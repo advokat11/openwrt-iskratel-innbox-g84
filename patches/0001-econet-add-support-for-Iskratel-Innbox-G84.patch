@@ -1,4 +1,4 @@
-From 5d543364dce5813c9e27309b2cdfc115848282fa Mon Sep 17 00:00:00 2001
+From 782876afe43b6fc2c627471e3a6a0616aeb11326 Mon Sep 17 00:00:00 2001
 From: advokat11 <advokat11@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 12:10:29 +0300
 Subject: [PATCH] econet: add support for Iskratel Innbox G84
@@ -22,11 +22,17 @@ Flash layout
 0x0000000 0x0040000 bootloader (base MAC at 0x3fe48)
 0x0040000 0x0040000 romfile
 0x0080000 0x0400000 tclinux_kernel (TRX)
-0x0480000 0xd940000 ubi
+0x0480000 0x4f00000 ubi
+0x53e0000 0x0020000 bootflag (stock bootEnv)
 0xddc0000 0x0240000 reservearea (WiFi EEPROM at 0x40000 and 0x1c0000)
 
-The stock A/B layout is not kept: OpenWrt uses the whole area up to
-the reservearea, like the bootloader recovery page writes it.
+The stock A/B layout is not kept, but UBI must end before the stock
+bootEnv area: the bootloader keeps its boot flag at 0x53e0fff ('0'
+main, '1' slave) and a version string at 0x53e1000, and erases and
+rewrites that block on every boot when the version string is missing.
+With the flag set to '1' it also boots, and writes uploads to, the
+slave slot at 0x2880000. The bootflag partition allows checking and
+setting the flag from OpenWrt.
 
 Ports
 -----
@@ -41,16 +47,21 @@ not confirmed against the stock firmware.
 
 Installation (no UART needed)
 -----------------------------
-1. Power off, hold the reset button, power on and keep holding it for
-   about 20 seconds. The bootloader starts "TC Rescue Page" on
-   192.168.1.1.
-2. Set a static address in 192.168.1.0/24 on the PC and connect it to
-   one of the ports 2-4.
-3. Upload openwrt-econet-en7528-iskratel_innbox-g84-squashfs-tclinux.trx
-   on http://192.168.1.1/; the file name must contain "tclinux.bin":
+1. Start the "TC Rescue Page" on 192.168.1.1: hold reset while the
+   bootloader starts, or send it a magic Ethernet frame (ethertype
+   0x07b4 with a fixed 64-byte payload) during the first seconds after
+   power-on.
+2. Connect a PC with an address in 192.168.1.0/24.
+3. Upload an initramfs kernel in TRX format as "tclinux.bin":
    curl -F "FWupload=@<image>;filename=tclinux.bin" -F Upload=Upload \
         http://192.168.1.1/
-4. OpenWrt comes up on 192.168.1.1 after about a minute.
+4. From the initramfs, on ports 2-4: make sure the boot flag is '0',
+   run "ubiformat /dev/mtdX -y" on the ubi partition and sysupgrade
+   the squashfs-sysupgrade.bin image.
+
+The tclinux.trx factory image only works on an erased ubi area: PEBs
+left over from an earlier UBI or from the stock firmware make the
+attach fail.
 
 Back up the whole flash before installing: the stock firmware can only
 be restored from such a dump.
@@ -60,9 +71,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  .../econet/base-files/etc/board.d/02_network  |   3 +
  .../econet/base-files/lib/upgrade/platform.sh |   2 +
- .../econet/dts/en7528_iskratel_innbox-g84.dts | 246 ++++++++++++++++++
+ .../econet/dts/en7528_iskratel_innbox-g84.dts | 258 ++++++++++++++++++
  target/linux/econet/image/en7528.mk           |  10 +
- 4 files changed, 261 insertions(+)
+ 4 files changed, 273 insertions(+)
  create mode 100644 target/linux/econet/dts/en7528_iskratel_innbox-g84.dts
 
 diff --git a/target/linux/econet/base-files/etc/board.d/02_network b/target/linux/econet/base-files/etc/board.d/02_network
@@ -101,10 +112,10 @@ index 19c0072e63..90fcca15c5 100644
  		CI_KERNPART="tclinux_kernel"
 diff --git a/target/linux/econet/dts/en7528_iskratel_innbox-g84.dts b/target/linux/econet/dts/en7528_iskratel_innbox-g84.dts
 new file mode 100644
-index 0000000000..a6eab194bd
+index 0000000000..71b064595e
 --- /dev/null
 +++ b/target/linux/econet/dts/en7528_iskratel_innbox-g84.dts
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,258 @@
 +// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +/dts-v1/;
 +
@@ -325,9 +336,21 @@ index 0000000000..a6eab194bd
 +			econet,enable-remap;
 +		};
 +
++		/*
++		 * UBI must end before the stock bootEnv area: the bootloader
++		 * erases and rewrites the boot flag block at 0x53e0000 whenever
++		 * its version string is missing.
++		 */
 +		partition1@480000 {
 +			label = "ubi";
-+			reg = <0x480000 0xd940000>;
++			reg = <0x480000 0x4f00000>;
++		};
++
++		/* Boot flag at +0xfff ('0' main, '1' slave), version at +0x1000 */
++		partition1@53e0000 {
++			label = "bootflag";
++			reg = <0x53e0000 0x20000>;
++			econet,enable-remap;
 +		};
 +
 +		partition@ddc0000 {
@@ -352,7 +375,7 @@ index 0000000000..a6eab194bd
 +	};
 +};
 diff --git a/target/linux/econet/image/en7528.mk b/target/linux/econet/image/en7528.mk
-index 7affa04316..fbd8cb58e7 100644
+index 7affa04316..5f3b1c49c9 100644
 --- a/target/linux/econet/image/en7528.mk
 +++ b/target/linux/econet/image/en7528.mk
 @@ -30,6 +30,16 @@ define Device/dasan_h660gm-a-generic
@@ -364,7 +387,7 @@ index 7affa04316..fbd8cb58e7 100644
 +  DEVICE_VENDOR := Iskratel
 +  DEVICE_MODEL := Innbox G84
 +  DEVICE_DTS := en7528_iskratel_innbox-g84
-+  FACTORY_SIZE := 226560k
++  FACTORY_SIZE := 85504k
 +  DEVICE_PACKAGES := kmod-usb3 kmod-mt7603 kmod-mt7615e kmod-mt7615-firmware
 +endef
 +TARGET_DEVICES += iskratel_innbox-g84

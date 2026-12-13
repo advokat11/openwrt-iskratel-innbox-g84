@@ -218,9 +218,21 @@
 			econet,enable-remap;
 		};
 
+		/*
+		 * UBI must end before the stock bootEnv area: the bootloader
+		 * erases and rewrites the boot flag block at 0x53e0000 whenever
+		 * its version string is missing.
+		 */
 		partition1@480000 {
 			label = "ubi";
-			reg = <0x480000 0xd940000>;
+			reg = <0x480000 0x4f00000>;
+		};
+
+		/* Boot flag at +0xfff ('0' main, '1' slave), version at +0x1000 */
+		partition1@53e0000 {
+			label = "bootflag";
+			reg = <0x53e0000 0x20000>;
+			econet,enable-remap;
 		};
 
 		partition@ddc0000 {

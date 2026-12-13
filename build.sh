@@ -12,6 +12,7 @@ git am "$HERE"/patches/*.patch
 ./scripts/feeds update -a
 ./scripts/feeds install -a
 cp "$HERE/diffconfig" .config
+rm -rf files && cp -r "$HERE/files" files
 make defconfig
 make -j"$(nproc)" download
 make -j"$(nproc)"

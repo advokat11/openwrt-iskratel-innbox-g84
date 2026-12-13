@@ -1,0 +1,3 @@
+# The official snapshots have no econet target feed: drop it from distfeeds
+sed -i 's|^\(https://downloads.openwrt.org/.*/targets/econet/.*\)|# \1|' /etc/apk/repositories.d/distfeeds.list
+exit 0
