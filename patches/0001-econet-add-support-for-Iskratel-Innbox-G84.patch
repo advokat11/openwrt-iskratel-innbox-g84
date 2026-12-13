@@ -1,4 +1,4 @@
-From fd3b797ca1e7d2c0ad28aef27b6ef2c26f474b1e Mon Sep 17 00:00:00 2001
+From 5d543364dce5813c9e27309b2cdfc115848282fa Mon Sep 17 00:00:00 2001
 From: advokat11 <advokat11@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 12:10:29 +0300
 Subject: [PATCH] econet: add support for Iskratel Innbox G84
@@ -30,8 +30,8 @@ the reservearea, like the bootloader recovery page writes it.
 
 Ports
 -----
-The front-panel LAN numbering is reversed relative to the switch ports.
-Ports are named as printed on the case: LAN1-LAN3 are LAN, LAN4 is WAN.
+The four front-panel ports are printed LAN1-LAN4 and map to switch
+ports 1-4. Port 1 is WAN, ports 2-4 are LAN.
 
 MAC addresses
 -------------
@@ -45,7 +45,7 @@ Installation (no UART needed)
    about 20 seconds. The bootloader starts "TC Rescue Page" on
    192.168.1.1.
 2. Set a static address in 192.168.1.0/24 on the PC and connect it to
-   LAN1-LAN3.
+   one of the ports 2-4.
 3. Upload openwrt-econet-en7528-iskratel_innbox-g84-squashfs-tclinux.trx
    on http://192.168.1.1/; the file name must contain "tclinux.bin":
    curl -F "FWupload=@<image>;filename=tclinux.bin" -F Upload=Upload \
@@ -60,13 +60,13 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  .../econet/base-files/etc/board.d/02_network  |   3 +
  .../econet/base-files/lib/upgrade/platform.sh |   2 +
- .../econet/dts/en7528_iskratel_innbox-g84.dts | 247 ++++++++++++++++++
+ .../econet/dts/en7528_iskratel_innbox-g84.dts | 246 ++++++++++++++++++
  target/linux/econet/image/en7528.mk           |  10 +
- 4 files changed, 262 insertions(+)
+ 4 files changed, 261 insertions(+)
  create mode 100644 target/linux/econet/dts/en7528_iskratel_innbox-g84.dts
 
 diff --git a/target/linux/econet/base-files/etc/board.d/02_network b/target/linux/econet/base-files/etc/board.d/02_network
-index 8bb6b25b0b..fe9a1fef9c 100644
+index 8bb6b25b0b..a63af28489 100644
 --- a/target/linux/econet/base-files/etc/board.d/02_network
 +++ b/target/linux/econet/base-files/etc/board.d/02_network
 @@ -14,6 +14,9 @@ econet_setup_interfaces()
@@ -74,7 +74,7 @@ index 8bb6b25b0b..fe9a1fef9c 100644
  		ucidef_set_interface_lan "lan1 lan2 lan3 lan4"
  		;;
 +	iskratel,innbox-g84)
-+		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3" "wan"
++		ucidef_set_interfaces_lan_wan "lan2 lan3 lan4" "wan"
 +		;;
  	*)
  		# The remaining boards have no DSA switch driver yet.
@@ -101,10 +101,10 @@ index 19c0072e63..90fcca15c5 100644
  		CI_KERNPART="tclinux_kernel"
 diff --git a/target/linux/econet/dts/en7528_iskratel_innbox-g84.dts b/target/linux/econet/dts/en7528_iskratel_innbox-g84.dts
 new file mode 100644
-index 0000000000..4498d01255
+index 0000000000..a6eab194bd
 --- /dev/null
 +++ b/target/linux/econet/dts/en7528_iskratel_innbox-g84.dts
-@@ -0,0 +1,247 @@
+@@ -0,0 +1,246 @@
 +// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +/dts-v1/;
 +
@@ -255,7 +255,6 @@ index 0000000000..4498d01255
 +	status = "okay";
 +};
 +
-+/* Front-panel numbering is reversed relative to the switch ports */
 +&gsw_port1 {
 +	label = "wan";
 +	status = "okay";
@@ -264,17 +263,17 @@ index 0000000000..4498d01255
 +};
 +
 +&gsw_port2 {
-+	label = "lan3";
-+	status = "okay";
-+};
-+
-+&gsw_port3 {
 +	label = "lan2";
 +	status = "okay";
 +};
 +
++&gsw_port3 {
++	label = "lan3";
++	status = "okay";
++};
++
 +&gsw_port4 {
-+	label = "lan1";
++	label = "lan4";
 +	status = "okay";
 +};
 +
