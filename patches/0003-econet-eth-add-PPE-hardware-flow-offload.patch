@@ -1,0 +1,662 @@
+From 8738d2186ed853c360c4436c06210e876ce52bdc Mon Sep 17 00:00:00 2001
+From: advokat11 <advokat11@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 19:15:02 +0300
+Subject: [PATCH 3/3] econet-eth: add PPE hardware flow offload
+
+Program the EN7528 PPE (packet processing engine) and offload IPv4
+TCP/UDP flows between switch ports through nf_flow_table
+(flow_offloading_hw=1).
+
+Also route PPE CPU reasons to RX ring 1: the reset defaults send some
+reasons to rings 2/3, which the driver does not service, and the
+frame engine stalls the CPU on the first PPE hits.
+
+Signed-off-by: advokat11 <advokat11@users.noreply.github.com>
+---
+ .../patches/100-ppe-flow-offload.patch        | 634 ++++++++++++++++++
+ 1 file changed, 634 insertions(+)
+ create mode 100644 package/kernel/econet-eth/patches/100-ppe-flow-offload.patch
+
+diff --git a/package/kernel/econet-eth/patches/100-ppe-flow-offload.patch b/package/kernel/econet-eth/patches/100-ppe-flow-offload.patch
+new file mode 100644
+index 0000000000..110a7f195e
+--- /dev/null
++++ b/package/kernel/econet-eth/patches/100-ppe-flow-offload.patch
+@@ -0,0 +1,634 @@
++diff -ruN a/econet_eth.c b/econet_eth.c
++--- a/econet_eth.c	2026-12-13 19:06:15.806680714 +0300
+++++ b/econet_eth.c	2026-12-13 19:06:15.809127565 +0300
++@@ -303,6 +303,9 @@
++ 		unregister_netdev(eth->ports[i]);
++ 	}
++ 
+++	/* after the ports: unregistering them flushes the offloaded flows */
+++	en75_ppe_exit();
+++
++ 	platform_set_drvdata(pdev, NULL);
++ }
++ 
++@@ -416,6 +419,11 @@
++ 		en75_wreg(EN75_MFC_CONFIG, &regs->switch_regs[MT753X_MFC / 4]);
++ 	}
++ 
+++	err = en75_ppe_init(&pdev->dev, regs, eth->ports[0]);
+++	if (err)
+++		dev_warn(&pdev->dev, "PPE init failed %pe, no offload\n",
+++			 ERR_PTR(err));
+++
++ 	return 0;
++ 
++ error:
++diff -ruN a/econet_eth.h b/econet_eth.h
++--- a/econet_eth.h	2026-12-13 19:06:15.814463981 +0300
+++++ b/econet_eth.h	2026-12-13 19:06:15.816729913 +0300
++@@ -167,6 +167,12 @@
++ 	struct device *dev;
++ };
++ 
+++/* econet_ppe.c */
+++int en75_ppe_init(struct device *dev, void __iomem *fe, struct net_device *gdm1);
+++void en75_ppe_exit(void);
+++int en75_ppe_setup_tc(struct net_device *dev, enum tc_setup_type type,
+++		      void *type_data);
+++
++ /* Called in softirq context */
++ int en75_rx_before_recv(struct en75_eth *eth, struct sk_buff *skb,
++ 			enum etx_fport sport);
++diff -ruN a/econet_port.c b/econet_port.c
++--- a/econet_port.c	2026-12-13 19:06:15.810334125 +0300
+++++ b/econet_port.c	2026-12-13 19:06:15.812884875 +0300
++@@ -399,6 +399,7 @@
++ 	.ndo_start_xmit		= en75_dev_xmit,
++ 	.ndo_get_stats64        = en75_dev_get_stats64,
++ 	.ndo_set_mac_address	= en75_dev_set_macaddr,
+++	.ndo_setup_tc		= en75_ppe_setup_tc,
++ };
++ 
++ static const struct ethtool_ops en75_ethtool_ops = {
++@@ -445,10 +446,10 @@
++ 	 *   - TODO: When we get the PPE working, we will enable this for
++ 	 *           TC_SETUP_BLOCK / TC_SETUP_FT for NAT flow-table offloading.
++ 	 */
++-	ndev->hw_features = 0;
+++	ndev->hw_features = NETIF_F_HW_TC;	/* PPE flow offload, econet_ppe.c */
++ 
++ 	ndev->features |= ndev->hw_features;
++-	ndev->vlan_features = ndev->hw_features;
+++	ndev->vlan_features = 0;
++ 	ndev->dev.of_node = np;
++ 	SET_NETDEV_DEV(ndev, eth->dev);
++ 
++diff -ruN a/econet_ppe.c b/econet_ppe.c
++--- a/econet_ppe.c	1970-01-01 03:00:00.000000000 +0300
+++++ b/econet_ppe.c	2026-12-13 19:06:15.827825170 +0300
++@@ -0,0 +1,556 @@
+++// SPDX-License-Identifier: GPL-2.0-only
+++/*
+++ * EN7528 PPE (packet processing engine) flow offload, IPv4 NAPT only.
+++ *
+++ * Reverse engineered from the stock hw_nat.ko / fe_core.ko / eth.ko, see
+++ * PPE_NOTES.md. The PPE layout is close to the MT7621 one (64 byte FoE
+++ * entries, 1024 entries, 2-way buckets). Flows from nf_flow_table are written
+++ * straight into their hash bucket in the BIND state.
+++ *
+++ * Only flows from a DSA user port (MT7530 "mtk" tag) to another DSA user port
+++ * behind GDM1 are offloaded. Everything else stays in software.
+++ */
+++#include <linux/dma-mapping.h>
+++#include <linux/etherdevice.h>
+++#include <linux/rhashtable.h>
+++#include <linux/unaligned.h>
+++#include <net/dsa.h>
+++#include <net/flow_offload.h>
+++#include <net/pkt_cls.h>
+++
+++#include "econet_eth.h"
+++
+++static bool ppe = true;
+++module_param(ppe, bool, 0444);
+++MODULE_PARM_DESC(ppe, "Enable PPE hardware flow offload (default 1)");
+++
+++#define FE_FOE_TS		0x010	/* 1 Hz timestamp, low 15 bits used */
+++#define CDMA1_CRSN_QSEL(n)	(0x410 + 4 * (n))
+++#define CDMA2_CRSN_QSEL(n)	(0x1410 + 4 * (n))
+++#define GDM1_FWD_CFG		0x500
+++#define GDM1_STAG_EN		0x510
+++#define FE_CACHE_CFG		0xf34
+++#define PPE(x)			(0xe00 + (x))
+++
+++#define FOE_NENT		1024
+++#define FOE_WORDS		16	/* 64 byte entries */
+++
+++#define IB1_TS			GENMASK(14, 0)
+++#define IB1_VLAN_LAYER(x)	((x) << 16)
+++#define IB1_TTL			BIT(24)	/* decrement TTL, set by stock */
+++#define IB1_STATE		GENMASK(29, 28)
+++#define IB1_STATE_BIND		2
+++#define IB1_UDP			BIT(30)
+++/* ib2: acnt/meter groups unused (63), dest port 1 = GDM1 (the only valid
+++ * destination on EN7528, the stock driver forces it). */
+++#define IB2_GDM1		((63 << 18) | (63 << 12) | (1 << 5))
+++
+++struct en75_ppe_flow {
+++	struct rhash_head	node;
+++	unsigned long		cookie;
+++	int			idx;
+++	u32			tuple[3];	/* sip, dip, sport << 16 | dport */
+++};
+++
+++static const struct rhashtable_params flow_ht_params = {
+++	.head_offset = offsetof(struct en75_ppe_flow, node),
+++	.key_offset = offsetof(struct en75_ppe_flow, cookie),
+++	.key_len = sizeof(unsigned long),
+++	.automatic_shrinking = true,
+++};
+++
+++/* ponytail: one PPE per SoC, a single global instance is enough */
+++static struct {
+++	void __iomem		*fe;
+++	struct net_device	*gdm1;
+++	u32			*foe;
+++	dma_addr_t		foe_pa;
+++	struct rhashtable	flows;
+++	struct mutex		lock;
+++	bool			up;
+++} p;
+++
+++static void rmw(u32 off, u32 val, int shift, int width)
+++{
+++	u32 m = GENMASK(shift + width - 1, shift);
+++
+++	writel((readl(p.fe + off) & ~m) | ((val << shift) & m), p.fe + off);
+++}
+++
+++/* Bucket index, verified against hardware-created entries (hash mode 0) */
+++static int foe_hash(const u32 *t)
+++{
+++	u32 s = t[2] ^ t[1] ^ t[0] ^ ror32(0x12345678, 24);
+++	u32 b = (s & 0x1ff) ^ (s >> 27) ^ ((s >> 18) & 0x1ff) ^ ((s >> 9) & 0x1ff);
+++
+++	return b * 2;
+++}
+++
+++static u32 *foe_entry(int idx)
+++{
+++	return p.foe + idx * FOE_WORDS;
+++}
+++
+++static bool foe_is(const u32 *e, const u32 *t)
+++{
+++	return e[1] == t[0] && e[2] == t[1] && e[3] == t[2];
+++}
+++
+++/*
+++ * The FE resets with some CPU reasons (21 keepalive, 22 force-to-cpu, 24/25
+++ * multicast) steered to QDMA RX rings 2/3. This driver only services rings
+++ * 0 and 1, so the first keepalive of a bound flow would fill a dead ring and
+++ * stall the whole FE. Steer every reason to ring 1 like the stock fe_core.
+++ */
+++static void ppe_fix_crsn_qsel(void)
+++{
+++	int n, f;
+++
+++	for (n = 0; n < 4; n++) {
+++		u32 off[2] = { CDMA1_CRSN_QSEL(n), CDMA2_CRSN_QSEL(n) };
+++
+++		for (f = 0; f < 2; f++) {
+++			u32 v = readl(p.fe + off[f]);
+++			int i;
+++
+++			for (i = 0; i < 32; i += 4)
+++				if (((v >> i) & 0xf) > 1)
+++					v = (v & ~(0xfu << i)) | (1u << i);
+++			writel(v, p.fe + off[f]);
+++		}
+++	}
+++}
+++
+++static void ppe_hw_init(void)
+++{
+++	ppe_fix_crsn_qsel();
+++
+++	/* FE ether types (stock fe_core sub_2AC): 8100, 88a8, 0800, 86dd */
+++	writel(1, p.fe + 0x280);
+++	writel(0x88a88100, p.fe + 0x290);
+++	writel(0x08000000 | 0x8100, p.fe + 0x294);
+++	writel(0x86dd, p.fe + 0x298);
+++	writel(0x1f, p.fe + 0x284);
+++
+++	/* IP checks, as stock hw_nat.ko */
+++	writel(0, p.fe + PPE(0x0c));
+++	writel(0, p.fe + PPE(0x10));
+++	writel(0, p.fe + PPE(0x14));
+++	writel(0, p.fe + PPE(0x18));
+++	writel(0x70007, p.fe + PPE(0x08));
+++	rmw(PPE(0x04), 0, 16, 1);
+++	rmw(PPE(0x0c), 47, 0, 8);
+++	rmw(PPE(0x0c), 50, 8, 8);
+++	writel(1917, p.fe + PPE(0x88));
+++
+++	/* ponytail: PPE entry cache off, entries are rewritten in DRAM;
+++	 * enable it with a cache flush on every write if lookups get slow */
+++	rmw(FE_CACHE_CFG, 0, 0, 1);
+++
+++	writel(0x07d407d0, p.fe + 0xf0c);
+++	writel(0x07dc07d8, p.fe + 0xf10);
+++	writel(0x7e0, p.fe + 0xf14);
+++	/* flow types: IPv4 NAPT etc, L2 bridge learning (bit 15) off */
+++	writel((readl(p.fe + PPE(0x04)) & 0x10000) | 0x620b0c0, p.fe + PPE(0x04));
+++
+++	writel(p.foe_pa, p.fe + PPE(0x20));
+++	rmw(PPE(0x1c), 0, 0, 3);		/* 1024 entries */
+++	rmw(PPE(0x1c), 0, 14, 2);		/* hash mode 0 */
+++	writel(0x12345678, p.fe + PPE(0x44));	/* hash seed */
+++	rmw(PPE(0x1c), 0, 3, 1);		/* 64 byte entries */
+++	rmw(PPE(0x1c), 3, 4, 2);
+++	rmw(PPE(0x1c), 0x1f, 7, 5);		/* age out */
+++	rmw(PPE(0x38), 1000, 16, 16);
+++	rmw(PPE(0x38), 3, 0, 8);
+++	rmw(PPE(0x3c), 15, 0, 15);
+++	rmw(PPE(0x3c), 15, 16, 15);
+++	rmw(PPE(0x40), 5, 16, 15);
+++	rmw(PPE(0x40), 15, 0, 15);
+++	/* keepalive off: mode 3 (stock) duplicates bound packets to the CPU */
+++	rmw(PPE(0x1c), 0, 12, 2);
+++	rmw(PPE(0x34), 1, 0, 16);
+++	rmw(PPE(0x34), 1, 16, 8);
+++	rmw(PPE(0x34), 1, 24, 8);
+++	rmw(PPE(0x30), 1, 16, 8);
+++	rmw(PPE(0x2c), 4000, 0, 14);
+++	rmw(PPE(0x2c), 4000, 16, 14);
+++	rmw(PPE(0x30), 8000, 0, 14);
+++	writel(30, p.fe + PPE(0x28));
+++	rmw(PPE(0x28), 30, 16, 16);
+++
+++	rmw(PPE(0x00), 1, 1, 1);
+++	rmw(PPE(0x00), 1, 8, 1);
+++	rmw(PPE(0x00), 1, 9, 1);
+++	rmw(PPE(0x00), 1, 6, 1);
+++	rmw(PPE(0x00), 0, 2, 4);
+++	rmw(PPE(0x00), 1, 0, 1);		/* PPE on */
+++	writel(0x500, p.fe + PPE(0x48));
+++
+++	/* GDM1 parses past the MT7530 special tag, DSA keeps working */
+++	writel(1, p.fe + GDM1_STAG_EN);
+++	/* GDM1 sends everything through the PPE (fport 4) */
+++	writel((readl(p.fe + GDM1_FWD_CFG) & ~0xffffu) | 0x4444,
+++	       p.fe + GDM1_FWD_CFG);
+++}
+++
+++int en75_ppe_init(struct device *dev, void __iomem *fe, struct net_device *gdm1)
+++{
+++	int err;
+++
+++	if (!ppe || !gdm1)
+++		return 0;
+++
+++	p.fe = fe;
+++	p.gdm1 = gdm1;
+++	mutex_init(&p.lock);
+++	p.foe = dmam_alloc_coherent(dev, FOE_NENT * FOE_WORDS * 4, &p.foe_pa,
+++				    GFP_KERNEL);
+++	if (!p.foe)
+++		return -ENOMEM;
+++
+++	err = rhashtable_init(&p.flows, &flow_ht_params);
+++	if (err)
+++		return err;
+++
+++	ppe_hw_init();
+++	p.up = true;
+++	dev_info(dev, "PPE flow offload enabled (%d entries)\n", FOE_NENT);
+++	return 0;
+++}
+++
+++static void flow_free(void *ptr, void *arg)
+++{
+++	kfree(ptr);
+++}
+++
+++void en75_ppe_exit(void)
+++{
+++	if (!p.up)
+++		return;
+++	mutex_lock(&p.lock);
+++	p.up = false;
+++	mutex_unlock(&p.lock);
+++	writel(readl(p.fe + GDM1_FWD_CFG) & ~0xffffu, p.fe + GDM1_FWD_CFG);
+++	rmw(PPE(0x00), 0, 0, 1);
+++	rhashtable_free_and_destroy(&p.flows, flow_free, NULL);
+++}
+++
+++/* DSA user port of our MT7530 behind GDM1, or -ENODEV */
+++static int dsa_port_of(struct net_device *dev)
+++{
+++	struct dsa_port *dp;
+++
+++	if (!dev)
+++		return -ENODEV;
+++	dp = dsa_port_from_netdev(dev);
+++	if (IS_ERR(dp) || dp->cpu_dp->tag_ops->proto != DSA_TAG_PROTO_MTK ||
+++	    dsa_port_to_conduit(dp) != p.gdm1)
+++		return -ENODEV;
+++	return dp->index;
+++}
+++
+++struct flow_data {
+++	u8	dmac[ETH_ALEN], smac[ETH_ALEN];
+++	__be32	saddr, daddr;
+++	__be16	sport, dport;
+++};
+++
+++static void mangle_eth(const struct flow_action_entry *act, struct flow_data *d)
+++{
+++	void *dest = (u8 *)d + act->mangle.offset;	/* dmac then smac */
+++	const void *src = &act->mangle.val;
+++
+++	if (act->mangle.offset > 8)
+++		return;
+++	if (act->mangle.mask == 0xffff) {
+++		src += 2;
+++		dest += 2;
+++	}
+++	memcpy(dest, src, act->mangle.mask ? 2 : 4);
+++}
+++
+++static int mangle_new_tuple(const struct flow_action_entry *act,
+++			    struct flow_data *d)
+++{
+++	u32 val = ntohl(act->mangle.val);
+++
+++	switch (act->mangle.htype) {
+++	case FLOW_ACT_MANGLE_HDR_TYPE_TCP:
+++	case FLOW_ACT_MANGLE_HDR_TYPE_UDP:
+++		if (act->mangle.offset == 0) {
+++			if (act->mangle.mask == ~htonl(0xffff))
+++				d->dport = cpu_to_be16(val);
+++			else
+++				d->sport = cpu_to_be16(val >> 16);
+++		} else if (act->mangle.offset == 2) {
+++			d->dport = cpu_to_be16(val);
+++		} else {
+++			return -EOPNOTSUPP;
+++		}
+++		return 0;
+++	case FLOW_ACT_MANGLE_HDR_TYPE_IP4:
+++		if (act->mangle.offset == offsetof(struct iphdr, saddr))
+++			memcpy(&d->saddr, &act->mangle.val, 4);
+++		else if (act->mangle.offset == offsetof(struct iphdr, daddr))
+++			memcpy(&d->daddr, &act->mangle.val, 4);
+++		else
+++			return -EOPNOTSUPP;
+++		return 0;
+++	case FLOW_ACT_MANGLE_HDR_TYPE_ETH:
+++		return 0;
+++	default:
+++		return -EOPNOTSUPP;
+++	}
+++}
+++
+++static int flow_replace(struct flow_cls_offload *f)
+++{
+++	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
+++	struct net_device *odev = NULL;
+++	struct flow_action_entry *act;
+++	struct flow_match_control ctl;
+++	struct flow_match_basic basic;
+++	struct flow_match_ports ports;
+++	struct flow_match_ipv4_addrs addrs;
+++	struct flow_match_meta meta;
+++	struct en75_ppe_flow *flow;
+++	struct flow_data d = {};
+++	int i, idx, slot, oport, err;
+++	u32 t[3], e[FOE_WORDS] = {};
+++	u8 proto;
+++
+++	if (rhashtable_lookup_fast(&p.flows, &f->cookie, flow_ht_params))
+++		return -EEXIST;
+++
+++	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META) ||
+++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL) ||
+++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC) ||
+++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
+++		return -EOPNOTSUPP;
+++
+++	/* Only traffic that enters through GDM1 passes the PPE */
+++	flow_rule_match_meta(rule, &meta);
+++	if (dsa_port_of(__dev_get_by_index(&init_net,
+++					   meta.key->ingress_ifindex)) < 0)
+++		return -EOPNOTSUPP;
+++
+++	flow_rule_match_control(rule, &ctl);
+++	if (ctl.key->addr_type != FLOW_DISSECTOR_KEY_IPV4_ADDRS ||
+++	    flow_rule_has_control_flags(ctl.mask->flags, f->common.extack))
+++		return -EOPNOTSUPP;
+++
+++	flow_rule_match_basic(rule, &basic);
+++	proto = basic.key->ip_proto;
+++	if (proto != IPPROTO_TCP && proto != IPPROTO_UDP)
+++		return -EOPNOTSUPP;
+++
+++	flow_rule_match_ports(rule, &ports);
+++	flow_rule_match_ipv4_addrs(rule, &addrs);
+++	d.saddr = addrs.key->src;
+++	d.daddr = addrs.key->dst;
+++	d.sport = ports.key->src;
+++	d.dport = ports.key->dst;
+++	t[0] = ntohl(d.saddr);
+++	t[1] = ntohl(d.daddr);
+++	t[2] = ntohs(d.sport) << 16 | ntohs(d.dport);
+++
+++	/* VLAN / PPPoE egress is not supported yet */
+++	flow_action_for_each(i, act, &rule->action) {
+++		switch (act->id) {
+++		case FLOW_ACTION_MANGLE:
+++			if (act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_ETH)
+++				mangle_eth(act, &d);
+++			else if ((err = mangle_new_tuple(act, &d)))
+++				return err;
+++			break;
+++		case FLOW_ACTION_REDIRECT:
+++			odev = act->dev;
+++			break;
+++		case FLOW_ACTION_CSUM:
+++		case FLOW_ACTION_PRIORITY:
+++			break;
+++		default:
+++			return -EOPNOTSUPP;
+++		}
+++	}
+++
+++	oport = dsa_port_of(odev);
+++	if (oport < 0 || !is_valid_ether_addr(d.smac) ||
+++	    !is_valid_ether_addr(d.dmac))
+++		return -EOPNOTSUPP;
+++
+++	e[1] = t[0];
+++	e[2] = t[1];
+++	e[3] = t[2];
+++	e[4] = IB2_GDM1;
+++	e[5] = ntohl(d.saddr);
+++	e[6] = ntohl(d.daddr);
+++	e[7] = ntohs(d.sport) << 16 | ntohs(d.dport);
+++	e[10] = oport << 8;			/* channel = switch port */
+++	e[11] = BIT(oport) << 16;		/* etype = MTK special tag */
+++	e[12] = get_unaligned_be32(d.dmac);
+++	e[13] = get_unaligned_be16(d.dmac + 4) << 16;
+++	e[14] = get_unaligned_be32(d.smac);
+++	e[15] = get_unaligned_be16(d.smac + 4) << 16;
+++
+++	flow = kzalloc(sizeof(*flow), GFP_KERNEL);
+++	if (!flow)
+++		return -ENOMEM;
+++
+++	/* Pick a slot of the 2-way bucket: our own flow, else any non-bound */
+++	idx = foe_hash(t);
+++	slot = -1;
+++	for (i = 0; i < 2; i++) {
+++		u32 *h = foe_entry(idx + i);
+++
+++		if (foe_is(h, t)) {
+++			slot = idx + i;
+++			break;
+++		}
+++		if (slot < 0 && FIELD_GET(IB1_STATE, h[0]) != IB1_STATE_BIND)
+++			slot = idx + i;
+++	}
+++	if (slot < 0) {
+++		kfree(flow);
+++		return -EBUSY;
+++	}
+++
+++	flow->cookie = f->cookie;
+++	flow->idx = slot;
+++	memcpy(flow->tuple, t, sizeof(t));
+++	err = rhashtable_insert_fast(&p.flows, &flow->node, flow_ht_params);
+++	if (err) {
+++		kfree(flow);
+++		return err;
+++	}
+++
+++	{
+++		u32 *h = foe_entry(slot);
+++
+++		WRITE_ONCE(h[0], 0);
+++		wmb();
+++		memcpy(h + 1, e + 1, (FOE_WORDS - 1) * 4);
+++		wmb();
+++		WRITE_ONCE(h[0], FIELD_PREP(IB1_STATE, IB1_STATE_BIND) |
+++			   (proto == IPPROTO_UDP ? IB1_UDP : 0) | IB1_TTL |
+++			   IB1_VLAN_LAYER(1) |
+++			   (readl(p.fe + FE_FOE_TS) & IB1_TS));
+++		wmb();
+++	}
+++	return 0;
+++}
+++
+++static int flow_destroy(struct flow_cls_offload *f)
+++{
+++	struct en75_ppe_flow *flow;
+++	u32 *h;
+++
+++	flow = rhashtable_lookup_fast(&p.flows, &f->cookie, flow_ht_params);
+++	if (!flow)
+++		return -ENOENT;
+++
+++	h = foe_entry(flow->idx);
+++	if (foe_is(h, flow->tuple)) {
+++		WRITE_ONCE(h[0], 0);
+++		wmb();
+++	}
+++	rhashtable_remove_fast(&p.flows, &flow->node, flow_ht_params);
+++	kfree(flow);
+++	return 0;
+++}
+++
+++static int flow_stats(struct flow_cls_offload *f)
+++{
+++	struct en75_ppe_flow *flow;
+++	u32 *h, ib1, idle;
+++
+++	flow = rhashtable_lookup_fast(&p.flows, &f->cookie, flow_ht_params);
+++	if (!flow)
+++		return -ENOENT;
+++
+++	h = foe_entry(flow->idx);
+++	ib1 = READ_ONCE(h[0]);
+++	/* Aged out or overwritten: report it idle so the flow times out */
+++	if (!foe_is(h, flow->tuple) ||
+++	    FIELD_GET(IB1_STATE, ib1) != IB1_STATE_BIND)
+++		idle = 3600;
+++	else
+++		idle = (readl(p.fe + FE_FOE_TS) - ib1) & IB1_TS;
+++	f->stats.lastused = jiffies - idle * HZ;
+++	return 0;
+++}
+++
+++static int ppe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
+++{
+++	struct flow_cls_offload *cls = type_data;
+++	struct net_device *dev = priv;
+++	int err;
+++
+++	if (!tc_can_offload(dev) || type != TC_SETUP_CLSFLOWER)
+++		return -EOPNOTSUPP;
+++
+++	mutex_lock(&p.lock);
+++	if (!p.up) {
+++		mutex_unlock(&p.lock);
+++		return -EOPNOTSUPP;
+++	}
+++	switch (cls->command) {
+++	case FLOW_CLS_REPLACE:
+++		err = flow_replace(cls);
+++		break;
+++	case FLOW_CLS_DESTROY:
+++		err = flow_destroy(cls);
+++		break;
+++	case FLOW_CLS_STATS:
+++		err = flow_stats(cls);
+++		break;
+++	default:
+++		err = -EOPNOTSUPP;
+++	}
+++	mutex_unlock(&p.lock);
+++	return err;
+++}
+++
+++static LIST_HEAD(block_cb_list);
+++
+++int en75_ppe_setup_tc(struct net_device *dev, enum tc_setup_type type,
+++		      void *type_data)
+++{
+++	struct flow_block_offload *f = type_data;
+++	struct flow_block_cb *block_cb;
+++
+++	if (dev != p.gdm1 ||
+++	    (type != TC_SETUP_BLOCK && type != TC_SETUP_FT) ||
+++	    f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
+++		return -EOPNOTSUPP;
+++
+++	f->driver_block_list = &block_cb_list;
+++	switch (f->command) {
+++	case FLOW_BLOCK_BIND:
+++		if (!p.up)
+++			return -EOPNOTSUPP;
+++		block_cb = flow_block_cb_lookup(f->block, ppe_block_cb, dev);
+++		if (block_cb) {
+++			flow_block_cb_incref(block_cb);
+++			return 0;
+++		}
+++		block_cb = flow_block_cb_alloc(ppe_block_cb, dev, dev, NULL);
+++		if (IS_ERR(block_cb))
+++			return PTR_ERR(block_cb);
+++		flow_block_cb_incref(block_cb);
+++		flow_block_cb_add(block_cb, f);
+++		list_add_tail(&block_cb->driver_list, &block_cb_list);
+++		return 0;
+++	case FLOW_BLOCK_UNBIND:
+++		block_cb = flow_block_cb_lookup(f->block, ppe_block_cb, dev);
+++		if (!block_cb)
+++			return -ENOENT;
+++		if (!flow_block_cb_decref(block_cb)) {
+++			flow_block_cb_remove(block_cb, f);
+++			list_del(&block_cb->driver_list);
+++		}
+++		return 0;
+++	default:
+++		return -EOPNOTSUPP;
+++	}
+++}
++diff -ruN a/Kbuild b/Kbuild
++--- a/Kbuild	2026-12-13 19:06:15.822288578 +0300
+++++ b/Kbuild	2026-12-13 19:06:15.824996535 +0300
++@@ -1,2 +1,2 @@
++ obj-m := econet-eth.o
++-econet-eth-y := econet_eth.o econet_eth_debug.o econet_qdma.o econet_port.o
++\ No newline at end of file
+++econet-eth-y := econet_eth.o econet_eth_debug.o econet_qdma.o econet_port.o econet_ppe.o
++\ No newline at end of file
+-- 
+2.53.0
+

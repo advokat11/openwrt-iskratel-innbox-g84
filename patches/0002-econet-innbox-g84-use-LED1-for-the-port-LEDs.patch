@@ -1,0 +1,84 @@
+From 510473fdde105d552fbc4a0b2cc493c745ca2f94 Mon Sep 17 00:00:00 2001
+From: advokat11 <advokat11@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 19:15:02 +0300
+Subject: [PATCH 2/3] econet: innbox-g84: use LED1 for the port LEDs
+
+The green port LEDs are wired to the GPHY LED1 pins, LED0 is not
+connected. The LED blink settings are shared by all ports, so only
+activity blink can be offloaded; set up netdev triggers "tx rx" for
+wan and lan2-lan4.
+
+Signed-off-by: advokat11 <advokat11@users.noreply.github.com>
+---
+ .../econet/base-files/etc/board.d/01_leds     |  7 ++++
+ .../econet/dts/en7528_iskratel_innbox-g84.dts | 39 +++++++++++++++++++
+ 2 files changed, 46 insertions(+)
+
+diff --git a/target/linux/econet/base-files/etc/board.d/01_leds b/target/linux/econet/base-files/etc/board.d/01_leds
+index 7b1a405171..ab5f2ee001 100644
+--- a/target/linux/econet/base-files/etc/board.d/01_leds
++++ b/target/linux/econet/base-files/etc/board.d/01_leds
+@@ -24,6 +24,13 @@ dasan,h660gm-a-generic)
+ 	ucidef_set_led_netdev "lan3-amber" "lan3" "amber:lan-3" "lan3" "link_10 link_100 tx rx"
+ 	ucidef_set_led_netdev "lan4-amber" "lan4" "amber:lan-4" "lan4" "link_10 link_100 tx rx"
+ 	;;
++iskratel,innbox-g84)
++	# Socket LEDs hang off the GPHY LED1 pins; the shared LED block only allows a per-port activity blink.
++	ucidef_set_led_netdev "wan" "wan" "mt7530-0:09:green:lan-1" "wan" "tx rx"
++	ucidef_set_led_netdev "lan2" "lan2" "mt7530-0:0a:green:lan-2" "lan2" "tx rx"
++	ucidef_set_led_netdev "lan3" "lan3" "mt7530-0:0b:green:lan-3" "lan3" "tx rx"
++	ucidef_set_led_netdev "lan4" "lan4" "mt7530-0:0c:green:lan-4" "lan4" "tx rx"
++	;;
+ jiofiber,jcow407|\
+ jiofiber,jcow414)
+ 	ucidef_set_led_netdev "lan1-amber" "lan1" "mt7530-0:09:amber:lan-1" "lan1" "link"
+diff --git a/target/linux/econet/dts/en7528_iskratel_innbox-g84.dts b/target/linux/econet/dts/en7528_iskratel_innbox-g84.dts
+index 71b064595e..0cab731b62 100644
+--- a/target/linux/econet/dts/en7528_iskratel_innbox-g84.dts
++++ b/target/linux/econet/dts/en7528_iskratel_innbox-g84.dts
+@@ -256,3 +256,42 @@
+ 		};
+ 	};
+ };
++
++/*
++ * The socket LEDs hang off the GPHY LED1 pins (LED0 is not wired). The four
++ * GPHYs share one LED control block, so the "on" condition cannot follow the
++ * link of each port; only the per-port activity blink can. Use LED1 for
++ * activity only (see board.d/01_leds).
++ */
++
++&gsw_phy1_led1 {
++	color = <LED_COLOR_ID_GREEN>;
++	function = LED_FUNCTION_LAN;
++	function-enumerator = <1>;
++	active-low;
++	status = "okay";
++};
++
++&gsw_phy2_led1 {
++	color = <LED_COLOR_ID_GREEN>;
++	function = LED_FUNCTION_LAN;
++	function-enumerator = <2>;
++	active-low;
++	status = "okay";
++};
++
++&gsw_phy3_led1 {
++	color = <LED_COLOR_ID_GREEN>;
++	function = LED_FUNCTION_LAN;
++	function-enumerator = <3>;
++	active-low;
++	status = "okay";
++};
++
++&gsw_phy4_led1 {
++	color = <LED_COLOR_ID_GREEN>;
++	function = LED_FUNCTION_LAN;
++	function-enumerator = <4>;
++	active-low;
++	status = "okay";
++};
+-- 
+2.53.0
+
