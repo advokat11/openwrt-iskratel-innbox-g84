@@ -23,9 +23,9 @@
 	};
 
 	aliases {
-		led-boot = &led_internet;
+		led-boot = &led_pon;
 		led-failsafe = &led_los;
-		led-running = &led_internet;
+		led-running = &led_pon;
 		led-upgrade = &led_wps;
 		label-mac-device = &gmac0;
 	};
@@ -33,34 +33,41 @@
 	leds {
 		compatible = "gpio-leds";
 
-		led-pon {
-			label = "green:pon";
+		led_pon: led-pon {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "pon";
 			gpios = <&pinctrl 6 GPIO_ACTIVE_LOW>;
 		};
 
 		led_los: led-los {
-			label = "red:los";
+			color = <LED_COLOR_ID_RED>;
+			function = "los";
 			gpios = <&pinctrl 7 GPIO_ACTIVE_LOW>;
 		};
 
-		led_internet: led-internet {
+		led-internet {
 			color = <LED_COLOR_ID_GREEN>;
 			function = LED_FUNCTION_WAN;
 			gpios = <&pinctrl 4 GPIO_ACTIVE_LOW>;
 		};
 
-		led-1 {
-			label = "red:led1";
+		led-indicator-1 {
+			color = <LED_COLOR_ID_RED>;
+			function = LED_FUNCTION_INDICATOR;
+			function-enumerator = <1>;
 			gpios = <&pinctrl 3 GPIO_ACTIVE_LOW>;
 		};
 
 		led_wps: led-wps {
-			label = "green:wps";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WPS;
 			gpios = <&pinctrl 38 GPIO_ACTIVE_LOW>;
 		};
 
-		led-2 {
-			label = "red:led2";
+		led-indicator-2 {
+			color = <LED_COLOR_ID_RED>;
+			function = LED_FUNCTION_INDICATOR;
+			function-enumerator = <2>;
 			gpios = <&pinctrl 34 GPIO_ACTIVE_LOW>;
 		};
 	};

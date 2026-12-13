@@ -1,71 +1,110 @@
-From 0422d2e7eb45baccd9b29f43e0beca609c3d006e Mon Sep 17 00:00:00 2001
-From: G84 port <noreply@example.invalid>
-Date: Sat, 12 Dec 2026 18:22:47 +0300
+From fd3b797ca1e7d2c0ad28aef27b6ef2c26f474b1e Mon Sep 17 00:00:00 2001
+From: advokat11 <advokat11@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 12:10:29 +0300
 Subject: [PATCH] econet: add support for Iskratel Innbox G84
 
-Iskratel Innbox G84 is a GPON ONT based on EcoNet EN7528.
+Iskratel Innbox G84 is a GPON ONT based on the EcoNet EN7528 SoC.
 
-Hardware:
-- SoC: EcoNet EN7528 (MIPS 1004Kc, 2 cores / 4 threads)
-- RAM: 512 MiB (448 MiB usable)
-- Flash: 256 MiB SPI NAND (Micron)
-- Ethernet: 4x 1GbE (switch)
-- WiFi: MT7603E 2.4 GHz, MT7615E 5 GHz
-- USB: 1x USB 3.0
-- GPON: not supported
+Hardware
+--------
+SoC:      EcoNet EN7528, MIPS 1004Kc, 2 cores / 4 threads
+RAM:      448 MiB usable (stock firmware reports MemTotal ~415 MiB)
+Flash:    256 MiB SPI NAND (Micron), 128 KiB erase block
+Ethernet: 4x 1 GbE (built-in switch)
+WiFi:     MT7603E 2.4 GHz b/g/n, MT7615E 5 GHz a/n/ac
+USB:      1x USB 3.0
+Buttons:  reset, WPS
+LEDs:     PON, LOS, Internet, WPS, 2x red indicators
+GPON:     not supported (no driver for the EcoNet xPON block)
 
-Flash layout follows the stock bootloader: kernel TRX at 0x80000,
-UBI from 0x480000 to the reservearea, which holds the WiFi calibration.
-The front-panel LAN numbering is reversed relative to the switch ports,
-LAN4 is used as WAN.
+Flash layout
+------------
+0x0000000 0x0040000 bootloader (base MAC at 0x3fe48)
+0x0040000 0x0040000 romfile
+0x0080000 0x0400000 tclinux_kernel (TRX)
+0x0480000 0xd940000 ubi
+0xddc0000 0x0240000 reservearea (WiFi EEPROM at 0x40000 and 0x1c0000)
+
+The stock A/B layout is not kept: OpenWrt uses the whole area up to
+the reservearea, like the bootloader recovery page writes it.
+
+Ports
+-----
+The front-panel LAN numbering is reversed relative to the switch ports.
+Ports are named as printed on the case: LAN1-LAN3 are LAN, LAN4 is WAN.
+
+MAC addresses
+-------------
+LAN uses the base MAC from the bootloader, which matches the stock
+label. 2.4 GHz, 5 GHz and WAN use base +1, +2 and +3; these offsets are
+not confirmed against the stock firmware.
+
+Installation (no UART needed)
+-----------------------------
+1. Power off, hold the reset button, power on and keep holding it for
+   about 20 seconds. The bootloader starts "TC Rescue Page" on
+   192.168.1.1.
+2. Set a static address in 192.168.1.0/24 on the PC and connect it to
+   LAN1-LAN3.
+3. Upload openwrt-econet-en7528-iskratel_innbox-g84-squashfs-tclinux.trx
+   on http://192.168.1.1/; the file name must contain "tclinux.bin":
+   curl -F "FWupload=@<image>;filename=tclinux.bin" -F Upload=Upload \
+        http://192.168.1.1/
+4. OpenWrt comes up on 192.168.1.1 after about a minute.
+
+Back up the whole flash before installing: the stock firmware can only
+be restored from such a dump.
+
+Signed-off-by: advokat11 <advokat11@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  .../econet/base-files/etc/board.d/02_network  |   3 +
  .../econet/base-files/lib/upgrade/platform.sh |   2 +
- .../econet/dts/en7528_iskratel_innbox-g84.dts | 240 ++++++++++++++++++
+ .../econet/dts/en7528_iskratel_innbox-g84.dts | 247 ++++++++++++++++++
  target/linux/econet/image/en7528.mk           |  10 +
- 4 files changed, 255 insertions(+)
- create mode 100755 target/linux/econet/dts/en7528_iskratel_innbox-g84.dts
+ 4 files changed, 262 insertions(+)
+ create mode 100644 target/linux/econet/dts/en7528_iskratel_innbox-g84.dts
 
 diff --git a/target/linux/econet/base-files/etc/board.d/02_network b/target/linux/econet/base-files/etc/board.d/02_network
-index 8bb6b25b0b..5e2b1fad6b 100644
+index 8bb6b25b0b..fe9a1fef9c 100644
 --- a/target/linux/econet/base-files/etc/board.d/02_network
 +++ b/target/linux/econet/base-files/etc/board.d/02_network
-@@ -7,6 +7,9 @@ econet_setup_interfaces()
- 	local board="$1"
- 
- 	case "$board" in
+@@ -14,6 +14,9 @@ econet_setup_interfaces()
+ 	jiofiber,jcow414)
+ 		ucidef_set_interface_lan "lan1 lan2 lan3 lan4"
+ 		;;
 +	iskratel,innbox-g84)
 +		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3" "wan"
 +		;;
- 	dasan,h660gm-a-airtel|\
- 	dasan,h660gm-a-generic|\
- 	econet,en7528-generic|\
+ 	*)
+ 		# The remaining boards have no DSA switch driver yet.
+ 		ucidef_set_interface_lan "eth0"
 diff --git a/target/linux/econet/base-files/lib/upgrade/platform.sh b/target/linux/econet/base-files/lib/upgrade/platform.sh
-index 19c0072e63..3c0174afd8 100644
+index 19c0072e63..90fcca15c5 100644
 --- a/target/linux/econet/base-files/lib/upgrade/platform.sh
 +++ b/target/linux/econet/base-files/lib/upgrade/platform.sh
-@@ -4,6 +4,7 @@ platform_check_image() {
- 	case "$board" in
+@@ -5,6 +5,7 @@ platform_check_image() {
  	chinamobile,gs3101|\
  	dasan,h660gm-a-airtel|\
-+	iskratel,innbox-g84|\
  	dasan,h660gm-a-generic|\
++	iskratel,innbox-g84|\
  	jiofiber,jcow407|\
  	jiofiber,jcow414)
-@@ -20,6 +21,7 @@ platform_do_upgrade() {
- 	case "$board" in
+ 		return 0
+@@ -21,6 +22,7 @@ platform_do_upgrade() {
  	chinamobile,gs3101|\
  	dasan,h660gm-a-airtel|\
-+	iskratel,innbox-g84|\
  	dasan,h660gm-a-generic|\
++	iskratel,innbox-g84|\
  	jiofiber,jcow407|\
  	jiofiber,jcow414)
+ 		CI_KERNPART="tclinux_kernel"
 diff --git a/target/linux/econet/dts/en7528_iskratel_innbox-g84.dts b/target/linux/econet/dts/en7528_iskratel_innbox-g84.dts
-new file mode 100755
-index 0000000000..8b7a60ca3a
+new file mode 100644
+index 0000000000..4498d01255
 --- /dev/null
 +++ b/target/linux/econet/dts/en7528_iskratel_innbox-g84.dts
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,247 @@
 +// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +/dts-v1/;
 +
@@ -91,9 +130,9 @@ index 0000000000..8b7a60ca3a
 +	};
 +
 +	aliases {
-+		led-boot = &led_internet;
++		led-boot = &led_pon;
 +		led-failsafe = &led_los;
-+		led-running = &led_internet;
++		led-running = &led_pon;
 +		led-upgrade = &led_wps;
 +		label-mac-device = &gmac0;
 +	};
@@ -101,34 +140,41 @@ index 0000000000..8b7a60ca3a
 +	leds {
 +		compatible = "gpio-leds";
 +
-+		led-pon {
-+			label = "green:pon";
++		led_pon: led-pon {
++			color = <LED_COLOR_ID_GREEN>;
++			function = "pon";
 +			gpios = <&pinctrl 6 GPIO_ACTIVE_LOW>;
 +		};
 +
 +		led_los: led-los {
-+			label = "red:los";
++			color = <LED_COLOR_ID_RED>;
++			function = "los";
 +			gpios = <&pinctrl 7 GPIO_ACTIVE_LOW>;
 +		};
 +
-+		led_internet: led-internet {
++		led-internet {
 +			color = <LED_COLOR_ID_GREEN>;
 +			function = LED_FUNCTION_WAN;
 +			gpios = <&pinctrl 4 GPIO_ACTIVE_LOW>;
 +		};
 +
-+		led-1 {
-+			label = "red:led1";
++		led-indicator-1 {
++			color = <LED_COLOR_ID_RED>;
++			function = LED_FUNCTION_INDICATOR;
++			function-enumerator = <1>;
 +			gpios = <&pinctrl 3 GPIO_ACTIVE_LOW>;
 +		};
 +
 +		led_wps: led-wps {
-+			label = "green:wps";
++			color = <LED_COLOR_ID_GREEN>;
++			function = LED_FUNCTION_WPS;
 +			gpios = <&pinctrl 38 GPIO_ACTIVE_LOW>;
 +		};
 +
-+		led-2 {
-+			label = "red:led2";
++		led-indicator-2 {
++			color = <LED_COLOR_ID_RED>;
++			function = LED_FUNCTION_INDICATOR;
++			function-enumerator = <2>;
 +			gpios = <&pinctrl 34 GPIO_ACTIVE_LOW>;
 +		};
 +	};
@@ -307,14 +353,13 @@ index 0000000000..8b7a60ca3a
 +	};
 +};
 diff --git a/target/linux/econet/image/en7528.mk b/target/linux/econet/image/en7528.mk
-index 7affa04316..dddbd0d669 100644
+index 7affa04316..fbd8cb58e7 100644
 --- a/target/linux/econet/image/en7528.mk
 +++ b/target/linux/econet/image/en7528.mk
-@@ -57,3 +57,13 @@ define Device/jiofiber_jcow407
-   DEVICE_DTS := en7528_jiofiber_jcow407
+@@ -30,6 +30,16 @@ define Device/dasan_h660gm-a-generic
  endef
- TARGET_DEVICES += jiofiber_jcow407
-+
+ TARGET_DEVICES += dasan_h660gm-a-generic
+ 
 +define Device/iskratel_innbox-g84
 +  $(call Device/tclinux-ubi)
 +  DEVICE_VENDOR := Iskratel
@@ -324,6 +369,10 @@ index 7affa04316..dddbd0d669 100644
 +  DEVICE_PACKAGES := kmod-usb3 kmod-mt7603 kmod-mt7615e kmod-mt7615-firmware
 +endef
 +TARGET_DEVICES += iskratel_innbox-g84
++
+ define Device/jiofiber_en7528
+   $(call Device/tclinux-ubi)
+   DEVICE_VENDOR := JioFiber
 -- 
 2.53.0
 
