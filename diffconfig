@@ -1,11 +1,6 @@
 CONFIG_TARGET_econet=y
 CONFIG_TARGET_econet_en7528=y
 CONFIG_TARGET_econet_en7528_DEVICE_iskratel_innbox-g84=y
-# CONFIG_FEED_luci is not set
-# CONFIG_FEED_packages is not set
-# CONFIG_FEED_routing is not set
-# CONFIG_FEED_telephony is not set
-# CONFIG_FEED_video is not set
 CONFIG_PACKAGE_cgi-io=y
 CONFIG_PACKAGE_libiwinfo=y
 CONFIG_PACKAGE_libiwinfo-data=y
