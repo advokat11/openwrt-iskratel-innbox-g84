@@ -1,4 +1,4 @@
-From ab9858424e9d644e5af9cccf707949a75295da82 Mon Sep 17 00:00:00 2001
+From 3b2db6f1760e80dd56abcddd7bfb360f47c42cd7 Mon Sep 17 00:00:00 2001
 From: g84 port <g84@localhost>
 Date: Mon, 14 Dec 2026 19:03:45 +0300
 Subject: [PATCH 1/2] econet-eth: add WHNAT PPE offload for WiFi
@@ -26,8 +26,8 @@ Based on the airoha_whnat work by Cristian Papa and Matheus Sampaio
 Queiroga.
 ---
  package/kernel/econet-eth/Makefile            |   2 +-
- .../patches/102-whnat-offload.patch           | 892 ++++++++++++++++++
- 2 files changed, 893 insertions(+), 1 deletion(-)
+ .../patches/102-whnat-offload.patch           | 909 ++++++++++++++++++
+ 2 files changed, 910 insertions(+), 1 deletion(-)
  create mode 100644 package/kernel/econet-eth/patches/102-whnat-offload.patch
 
 diff --git a/package/kernel/econet-eth/Makefile b/package/kernel/econet-eth/Makefile
@@ -45,10 +45,10 @@ index f83369f..14ea5db 100644
  PKG_SOURCE_URL:=https://github.com/cjdelisle/econet_eth.git
 diff --git a/package/kernel/econet-eth/patches/102-whnat-offload.patch b/package/kernel/econet-eth/patches/102-whnat-offload.patch
 new file mode 100644
-index 0000000..9ec6c5e
+index 0000000..3722e2c
 --- /dev/null
 +++ b/package/kernel/econet-eth/patches/102-whnat-offload.patch
-@@ -0,0 +1,892 @@
+@@ -0,0 +1,909 @@
 +--- a/Kbuild
 ++++ b/Kbuild
 +@@ -1,5 +1,5 @@
@@ -391,20 +391,35 @@ index 0000000..9ec6c5e
 + 	if (done < budget && napi_complete(napi)) {
 + 		union en75_irq_purpose purpose;
 + 		union irq_bit b;
-+@@ -679,6 +699,26 @@
++@@ -679,6 +699,41 @@
 + 		EBUSY : 0;
 + }
 + 
 ++int en75_whnat_qdma_xmit(struct en75_qdma *qdma, struct sk_buff *skb)
 ++{
+++	struct en75_q_tx *q = &qdma->q_tx[0];
 ++	union desc_msg msg = {};
-++	int ret;
+++	u16 idx;
+++	int ret, free = 0;
 ++
 ++	if (qdma->id || !READ_ONCE(qdma->users))
 ++		return -EOPNOTSUPP;
 ++
 ++	if (skb_is_nonlinear(skb) && skb_linearize(skb))
 ++		return -ENOMEM;
+++
+++	/* Leave enough descriptors for the LAN netdev: if a WHNAT frame made
+++	 * its TX path hit a full ring, the netdev queue would be stopped and
+++	 * could stay stopped when only WHNAT frames complete afterwards.
+++	 */
+++	spin_lock_bh(&q->lock_bh);
+++	for (idx = q->freelist_head;
+++	     idx != 0xffff && free < EN75_WHNAT_TX_RESERVE + 2;
+++	     idx = q->entry[idx].freelist_next)
+++		free++;
+++	spin_unlock_bh(&q->lock_bh);
+++	if (free < EN75_WHNAT_TX_RESERVE + 2)
+++		return -EAGAIN;
 ++
 ++	set_etx_channel(&msg.etx, 7);
 ++	set_etx_queue(&msg.etx, 0);
@@ -877,7 +892,7 @@ index 0000000..9ec6c5e
 ++}
 +--- a/econet_whnat.h
 ++++ b/econet_whnat.h
-+@@ -0,0 +1,46 @@
++@@ -0,0 +1,48 @@
 ++/* SPDX-License-Identifier: GPL-2.0-only */
 ++/*
 ++ * EcoNet WHNAT: PPE flow offload for WiFi netdevs without WED support.
@@ -897,6 +912,8 @@ index 0000000..9ec6c5e
 ++#define EN75_WHNAT_ETYPE		0x5678
 ++/* Headroom a handed-off bound frame needs for the WiFi TX descriptor. */
 ++#define EN75_WHNAT_RX_HEADROOM		64
+++/* TX descriptors handed-off frames may never take from the LAN ring. */
+++#define EN75_WHNAT_TX_RESERVE		32
 ++
 ++/* Bound frames collected in one NAPI poll, flushed per vif at its end. */
 ++struct en75_whnat_batch {

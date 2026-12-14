@@ -1,4 +1,4 @@
-From fade4e04fce6d50a210153a7118de3329721e2e0 Mon Sep 17 00:00:00 2001
+From 083f5d05be77ad10b46773b238591a0749e5fcf2 Mon Sep 17 00:00:00 2001
 From: g84 port <g84@localhost>
 Date: Mon, 14 Dec 2026 19:03:45 +0300
 Subject: [PATCH 2/2] mt76: hand received frames to the EN751221 WHNAT offload
