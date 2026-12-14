@@ -1,0 +1,159 @@
+From c875bae3ba93ebede312f9dec3dbdb941889ab23 Mon Sep 17 00:00:00 2001
+From: g84 port <g84@localhost>
+Date: Mon, 14 Dec 2026 16:13:29 +0300
+Subject: [PATCH 2/5] econet-xpon-config: add UCI ONU identity and module
+ loader
+
+Loads econet-xpon with the GPON serial / PLOAM password / WAN MAC from
+UCI (config econet-xpon) instead of a compiled-in identity, and syncs
+/etc/modules.d so the module comes up with the same identity on the next
+boot. Without a serial the module is deliberately not loaded.
+
+From openwrt/openwrt#24577 by AK Sharma.
+
+Signed-off-by: AK Sharma <maskachoska@yahoo.com>
+---
+ .../network/utils/econet-xpon-config/Makefile | 42 ++++++++++++++++
+ .../files/etc/config/econet-xpon              |  6 +++
+ .../files/etc/init.d/econet-xpon              | 48 +++++++++++++++++++
+ .../utils/econet-xpon-config/src/COPYING      | 11 +++++
+ 4 files changed, 107 insertions(+)
+ create mode 100644 package/network/utils/econet-xpon-config/Makefile
+ create mode 100644 package/network/utils/econet-xpon-config/files/etc/config/econet-xpon
+ create mode 100644 package/network/utils/econet-xpon-config/files/etc/init.d/econet-xpon
+ create mode 100644 package/network/utils/econet-xpon-config/src/COPYING
+
+diff --git a/package/network/utils/econet-xpon-config/Makefile b/package/network/utils/econet-xpon-config/Makefile
+new file mode 100644
+index 0000000..b3d8a60
+--- /dev/null
++++ b/package/network/utils/econet-xpon-config/Makefile
+@@ -0,0 +1,42 @@
++include $(TOPDIR)/rules.mk
++
++PKG_NAME:=econet-xpon-config
++PKG_VERSION:=1
++PKG_RELEASE:=1
++PKG_MAINTAINER:=AK Sharma <maskachoska@yahoo.com>
++PKG_LICENSE:=GPL-2.0-only
++PKG_LICENSE_FILES:=COPYING
++
++include $(INCLUDE_DIR)/package.mk
++
++define Package/econet-xpon-config
++  SECTION:=net
++  CATEGORY:=Network
++  SUBMENU:=WWAN
++  TITLE:=EcoNet EN7528 GPON ONU identity and module loader
++  DEPENDS:=@TARGET_econet +kmod-econet-xpon
++  PKGARCH:=all
++endef
++
++define Package/econet-xpon-config/description
++  UCI configuration (config econet-xpon: ONU serial / PLOAM password / WAN MAC)
++  and the init.d loader for the econet-xpon GPON driver. The loader loads the
++  kernel module with the identity from UCI; if no serial is provisioned the
++  driver is not loaded (so it never presents the MediaTek default serial to the
++  OLT). No credentials are hardcoded.
++endef
++
++define Build/Compile
++endef
++
++define Package/econet-xpon-config/conffiles
++/etc/config/econet-xpon
++endef
++
++define Package/econet-xpon-config/install
++	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/init.d
++	$(INSTALL_CONF) ./files/etc/config/econet-xpon $(1)/etc/config/econet-xpon
++	$(INSTALL_BIN) ./files/etc/init.d/econet-xpon $(1)/etc/init.d/econet-xpon
++endef
++
++$(eval $(call BuildPackage,econet-xpon-config))
+diff --git a/package/network/utils/econet-xpon-config/files/etc/config/econet-xpon b/package/network/utils/econet-xpon-config/files/etc/config/econet-xpon
+new file mode 100644
+index 0000000..3b2e402
+--- /dev/null
++++ b/package/network/utils/econet-xpon-config/files/etc/config/econet-xpon
+@@ -0,0 +1,6 @@
++config econet-xpon 'identity'
++	option gpon_sn ''
++	option gpon_pw ''
++	option wan_mac ''
++	# 1 = bring up the GPON MAC/optical PHY on load (needs fiber); 0 = safe load
++	option hw_enable '1'
+diff --git a/package/network/utils/econet-xpon-config/files/etc/init.d/econet-xpon b/package/network/utils/econet-xpon-config/files/etc/init.d/econet-xpon
+new file mode 100644
+index 0000000..9eb5012
+--- /dev/null
++++ b/package/network/utils/econet-xpon-config/files/etc/init.d/econet-xpon
+@@ -0,0 +1,48 @@
++#!/bin/sh /etc/rc.common
++# ONU identity (serial / PLOAM pw / WAN MAC) for the econet-xpon GPON driver.
++# UCI (config econet-xpon) is the source of truth; the LuCI "GPON Identity" page
++# edits it. This is the SOLE loader for the driver: the kmod package deliberately
++# ships NO kmodloader autoload, because loading the module without an identity
++# comes up with the MediaTek default serial (MTKG/0x00000001) and the OLT ranges
++# it to O5 then drops it to O3 (no data service). This script loads the module
++# WITH the identity from UCI and regenerates /etc/modules.d/91-econet-xpon so that
++# on subsequent boots kmodloader brings the driver up early WITH the identity
++# (kmodloader passes the trailing "arg=val" tokens as module options). A changed
++# identity takes effect on the next reboot.
++START=41
++STOP=89
++
++sync_autoload() {
++	local sn pw mac hw line
++	config_load econet-xpon
++	config_get sn identity gpon_sn
++	config_get pw identity gpon_pw
++	config_get mac identity wan_mac
++	config_get_bool hw identity hw_enable 1
++
++	if [ -z "$sn" ]; then
++		# No ONU serial provisioned. Do NOT load the driver bare (it would present
++		# the MediaTek default serial and thrash the OLT). Remove any stale autoload
++		# so kmodloader does not bring it up bare on the next boot either.
++		rm -f /etc/modules.d/91-econet-xpon
++		logger -t econet-xpon "no gpon_sn set (uci econet-xpon.identity) - driver NOT loaded; set the ONU serial via LuCI and reboot"
++		return 0
++	fi
++
++	line="econet-xpon gpon_sn=$sn xpon_hw=$hw"
++	[ -n "$pw" ]  && line="$line gpon_pw=$pw"
++	[ -n "$mac" ] && line="$line wan_mac=$mac"
++	echo "$line" > /etc/modules.d/91-econet-xpon
++
++	# If the driver is not up yet (first boot after provisioning, or the autoload
++	# was just written), bring it up now WITH the identity so this boot ranges
++	# correctly instead of waiting for the next reboot.
++	grep -q '^econet_xpon ' /proc/modules || insmod econet-xpon \
++		gpon_sn="$sn" xpon_hw="$hw" ${pw:+gpon_pw="$pw"} ${mac:+wan_mac="$mac"} 2>/dev/null
++	logger -t econet-xpon "autoload synced: $line"
++}
++
++boot()   { sync_autoload; }
++start()  { sync_autoload; }
++reload() { sync_autoload; echo "econet-xpon: identity written to autoload; reboot to apply." >&2; }
++stop()   { :; }
+diff --git a/package/network/utils/econet-xpon-config/src/COPYING b/package/network/utils/econet-xpon-config/src/COPYING
+new file mode 100644
+index 0000000..80f8f2e
+--- /dev/null
++++ b/package/network/utils/econet-xpon-config/src/COPYING
+@@ -0,0 +1,11 @@
++SPDX-License-Identifier: GPL-2.0-only
++
++This package is distributed under the terms of the GNU General Public License,
++version 2.
++
++    This program is free software; you can redistribute it and/or modify it
++    under the terms of the GNU General Public License, version 2, as
++    published by the Free Software Foundation.
++
++The full text of the GNU General Public License version 2 is available at
++https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+-- 
+2.56.1
+

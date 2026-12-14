@@ -1,0 +1,566 @@
+From 3ddee3f39b6a5399e5fcdb1c4a5de30fd674c015 Mon Sep 17 00:00:00 2001
+From: g84 port <g84@localhost>
+Date: Mon, 14 Dec 2026 16:13:29 +0300
+Subject: [PATCH 4/5] luci-app-econet-xpon: add GPON/OMCI status and identity
+ UI
+
+LuCI pages for the econet-xpon driver: PON/OMCI status, optical levels
+and the ONU identity (serial, PLOAM password, WAN MAC).
+
+From openwrt/openwrt#24577 by AK Sharma.
+
+Signed-off-by: AK Sharma <maskachoska@yahoo.com>
+---
+ package/luci/luci-app-econet-xpon/Makefile    |  51 +++++++
+ .../resources/view/econet-xpon/mibdata.js     |  52 +++++++
+ .../resources/view/econet-xpon/settings.js    |  53 +++++++
+ .../resources/view/econet-xpon/status.js      | 120 ++++++++++++++++
+ .../root/usr/libexec/rpcd/econet-xpon         | 134 ++++++++++++++++++
+ .../luci/menu.d/luci-app-econet-xpon.json     |  49 +++++++
+ .../rpcd/acl.d/luci-app-econet-xpon.json      |  14 ++
+ package/luci/luci-app-econet-xpon/src/COPYING |  11 ++
+ 8 files changed, 484 insertions(+)
+ create mode 100644 package/luci/luci-app-econet-xpon/Makefile
+ create mode 100644 package/luci/luci-app-econet-xpon/htdocs/luci-static/resources/view/econet-xpon/mibdata.js
+ create mode 100644 package/luci/luci-app-econet-xpon/htdocs/luci-static/resources/view/econet-xpon/settings.js
+ create mode 100644 package/luci/luci-app-econet-xpon/htdocs/luci-static/resources/view/econet-xpon/status.js
+ create mode 100644 package/luci/luci-app-econet-xpon/root/usr/libexec/rpcd/econet-xpon
+ create mode 100644 package/luci/luci-app-econet-xpon/root/usr/share/luci/menu.d/luci-app-econet-xpon.json
+ create mode 100644 package/luci/luci-app-econet-xpon/root/usr/share/rpcd/acl.d/luci-app-econet-xpon.json
+ create mode 100644 package/luci/luci-app-econet-xpon/src/COPYING
+
+diff --git a/package/luci/luci-app-econet-xpon/Makefile b/package/luci/luci-app-econet-xpon/Makefile
+new file mode 100644
+index 0000000..d1c9a06
+--- /dev/null
++++ b/package/luci/luci-app-econet-xpon/Makefile
+@@ -0,0 +1,51 @@
++include $(TOPDIR)/rules.mk
++
++PKG_NAME:=luci-app-econet-xpon
++PKG_VERSION:=1
++PKG_RELEASE:=1
++PKG_MAINTAINER:=AK Sharma <maskachoska@yahoo.com>
++PKG_LICENSE:=GPL-2.0-only
++PKG_LICENSE_FILES:=COPYING
++
++include $(INCLUDE_DIR)/package.mk
++
++define Package/luci-app-econet-xpon
++  SECTION:=luci
++  CATEGORY:=LuCI
++  SUBMENU:=3. Applications
++  TITLE:=GPON ONU identity (econet-xpon)
++  DEPENDS:=+luci-base +econet-xpon-config
++  PKGARCH:=all
++endef
++
++define Package/luci-app-econet-xpon/description
++  LuCI web UI to view GPON/OMCI status and edit the econet-xpon ONU identity -
++  serial number, PLOAM registration password and WAN MAC. The UCI config
++  (config econet-xpon) and the loader that passes it to the kernel module are
++  provided by econet-xpon-config; this package only adds the web pages on top
++  (no credentials are hardcoded).
++endef
++
++define Build/Compile
++endef
++
++define Package/luci-app-econet-xpon/install
++	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/econet-xpon
++	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/econet-xpon/settings.js \
++		$(1)/www/luci-static/resources/view/econet-xpon/settings.js
++	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/econet-xpon/status.js \
++		$(1)/www/luci-static/resources/view/econet-xpon/status.js
++	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/econet-xpon/mibdata.js \
++		$(1)/www/luci-static/resources/view/econet-xpon/mibdata.js
++	$(INSTALL_DIR) $(1)/usr/libexec/rpcd
++	$(INSTALL_BIN) ./root/usr/libexec/rpcd/econet-xpon \
++		$(1)/usr/libexec/rpcd/econet-xpon
++	$(INSTALL_DIR) $(1)/usr/share/luci/menu.d
++	$(INSTALL_DATA) ./root/usr/share/luci/menu.d/luci-app-econet-xpon.json \
++		$(1)/usr/share/luci/menu.d/luci-app-econet-xpon.json
++	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
++	$(INSTALL_DATA) ./root/usr/share/rpcd/acl.d/luci-app-econet-xpon.json \
++		$(1)/usr/share/rpcd/acl.d/luci-app-econet-xpon.json
++endef
++
++$(eval $(call BuildPackage,luci-app-econet-xpon))
+diff --git a/package/luci/luci-app-econet-xpon/htdocs/luci-static/resources/view/econet-xpon/mibdata.js b/package/luci/luci-app-econet-xpon/htdocs/luci-static/resources/view/econet-xpon/mibdata.js
+new file mode 100644
+index 0000000..cab090b
+--- /dev/null
++++ b/package/luci/luci-app-econet-xpon/htdocs/luci-static/resources/view/econet-xpon/mibdata.js
+@@ -0,0 +1,52 @@
++'use strict';
++'require view';
++'require rpc';
++'require poll';
++'require dom';
++
++var callRaw = rpc.declare({ object: 'econet-xpon', method: 'raw', expect: { } });
++
++function block(title, text) {
++	return E('div', {}, [
++		E('h3', { 'style': 'margin-top:1em' }, title),
++		E('pre', { 'style': 'white-space:pre-wrap;max-height:22em;overflow:auto' }, text || _('(empty)'))
++	]);
++}
++
++function render(d) {
++	d = d || {};
++	return E('div', {}, [
++		block(_('/proc/xpon/ponInfo'), d.ponInfo),
++		block(_('/proc/econet_xpon_optical'), d.optical),
++		block(_('/proc/gpon/stage_chk_cnt'), d.stage_chk),
++		block(_('/proc/gpon/power_management'), d.power_mgmt)
++	]);
++}
++
++return view.extend({
++	load: function() {
++		return callRaw().catch(function() { return {}; });
++	},
++
++	render: function(data) {
++		var container = E('div', { 'class': 'cbi-map' }, [
++			E('h2', {}, _('MIB data')),
++			E('div', { 'class': 'cbi-map-descr' },
++				_('Raw diagnostic state from the in-kernel econet-xpon driver. This target has no userspace OMCI MIB database, so the OMCI managed-entity dump is not available; the raw PON/optical driver procfs is shown instead.')),
++			E('div', { 'id': 'omci-raw' }, render(data))
++		]);
++
++		poll.add(function() {
++			return callRaw().then(function(d) {
++				var node = document.getElementById('omci-raw');
++				if (node) dom.content(node, render(d));
++			}).catch(function() {});
++		}, 5);
++
++		return container;
++	},
++
++	handleSave: null,
++	handleSaveApply: null,
++	handleReset: null
++});
+diff --git a/package/luci/luci-app-econet-xpon/htdocs/luci-static/resources/view/econet-xpon/settings.js b/package/luci/luci-app-econet-xpon/htdocs/luci-static/resources/view/econet-xpon/settings.js
+new file mode 100644
+index 0000000..d14f27b
+--- /dev/null
++++ b/package/luci/luci-app-econet-xpon/htdocs/luci-static/resources/view/econet-xpon/settings.js
+@@ -0,0 +1,53 @@
++'use strict';
++'require view';
++'require form';
++'require uci';
++
++return view.extend({
++	load: function() {
++		return uci.load('econet-xpon');
++	},
++
++	render: function() {
++		var m, s, o;
++
++		m = new form.Map('econet-xpon', _('GPON ONU Identity'),
++			_('Identity used by the <em>econet-xpon</em> GPON driver. These values are ' +
++			  'passed to the kernel module as parameters; the driver hardcodes nothing. ' +
++			  'Changing them takes effect after the driver reloads (a reboot is the safe ' +
++			  'way, since unloading the module while the fiber is up is not).'));
++
++		s = m.section(form.NamedSection, 'identity', 'econet-xpon', _('ONU identity'));
++		s.anonymous = true;
++		s.addremove = false;
++
++		o = s.option(form.Value, 'gpon_sn', _('GPON serial number'),
++			_('4 vendor ASCII characters followed by 8 hex digits, e.g. <code>MTKG00000001</code>. ' +
++			  'Leave empty to use the driver default. Read this from your unit\'s factory label/flash.'));
++		o.placeholder = 'MTKG00000001';
++		o.validate = function(section_id, value) {
++			if (value == null || value == '')
++				return true;
++			if (!/^[\x20-\x7e]{4}[0-9A-Fa-f]{8}$/.test(value))
++				return _('Expected 4 vendor characters + 8 hex digits (12 characters total)');
++			return true;
++		};
++
++		o = s.option(form.Value, 'gpon_pw', _('PLOAM password'),
++			_('GPON registration password (ASCII, up to 10 characters). Leave empty for none.'));
++		o.password = true;
++		o.validate = function(section_id, value) {
++			if (value != null && value.length > 10)
++				return _('Maximum 10 characters');
++			return true;
++		};
++
++		o = s.option(form.Value, 'wan_mac', _('WAN MAC address'),
++			_('MAC address for the <code>ponwan0</code> WAN interface. ' +
++			  'Leave empty for a random locally-administered address.'));
++		o.datatype = 'macaddr';
++		o.placeholder = '02:00:00:00:00:01';
++
++		return m.render();
++	}
++});
+diff --git a/package/luci/luci-app-econet-xpon/htdocs/luci-static/resources/view/econet-xpon/status.js b/package/luci/luci-app-econet-xpon/htdocs/luci-static/resources/view/econet-xpon/status.js
+new file mode 100644
+index 0000000..36ee1c9
+--- /dev/null
++++ b/package/luci/luci-app-econet-xpon/htdocs/luci-static/resources/view/econet-xpon/status.js
+@@ -0,0 +1,120 @@
++'use strict';
++'require view';
++'require rpc';
++'require poll';
++'require dom';
++
++var callStatus = rpc.declare({ object: 'econet-xpon', method: 'status', expect: { } });
++
++function na() { return E('span', { 'style': 'color:#888' }, _('Unavailable')); }
++function dash() { return E('span', { 'style': 'color:#888' }, '—'); }
++
++/* SFF-8472 DDM raw -> human units (raw values from /proc/econet_xpon_ddmi) */
++function ddmTemp(raw) { return (raw / 256).toFixed(3) + ' °C'; }          /* 1/256 C, signed */
++function ddmVolt(raw) { return (raw / 10000).toFixed(3) + ' V'; }              /* 100 uV/LSB */
++function ddmBias(raw) { return (raw * 2 / 1000).toFixed(3) + ' mA'; }          /* 2 uA/LSB */
++function ddmPower(raw) {                                                        /* 0.1 uW/LSB */
++	var uW = raw / 10;
++	if (raw <= 0) return '< -40.00 dBm (0 µW)';
++	var dbm = 10 * Math.log10(raw) - 40;   /* 10*log10(uW/1000) */
++	return dbm.toFixed(2) + ' dBm (' + uW.toFixed(3) + ' µW)';
++}
++
++function colored(text, kind) {
++	var c = ({ ok: '#2e7d32', warn: '#b26a00', bad: '#c62828' })[kind];
++	return c ? E('span', { 'style': 'color:' + c + ';font-weight:600' }, text) : text;
++}
++
++function stateCell(s) {
++	if (!s || s === 'unknown') return colored(_('unknown'), 'warn');
++	if (s === 'Error') return colored('Error', 'warn');
++	if (/^O5/.test(s)) return colored(s, 'ok');
++	return colored(s, 'warn');
++}
++
++function rows(d) {
++	d = d || {};
++	var agent = (d.driver_loaded && d.omci_daemon) ? colored(_('Enabled'), 'ok') : colored(_('Disabled'), 'bad');
++
++	return [
++		[ _('GPON state'),            stateCell(d.gpon_state) ],
++		[ _('Channel'),               d.channel === 'Up' ? colored('Up', 'ok') : colored(d.channel || 'Down', 'warn') ],
++		[ _('Downstream FEC'),        na() ],
++		[ _('Upstream FEC'),          na() ],
++		[ _('BOSA temperature'),      d.ddm_present ? ddmTemp(d.ddm_temp_8472)  : na() ],
++		[ _('BOSA supply voltage'),   d.ddm_present ? ddmVolt(d.ddm_vcc_8472)   : na() ],
++		[ _('BOSA TX bias'),          d.ddm_present ? ddmBias(d.ddm_bias_8472)  : na() ],
++		[ _('BOSA TX power'),         d.ddm_present ? ddmPower(d.ddm_txpwr_8472) : na() ],
++		[ _('BOSA RX power'),         d.ddm_present ? ddmPower(d.ddm_rxpwr_8472) : na() ],
++		[ _('Optical RX link'),       d.opt_rx ? (/DOWN|loss/i.test(d.opt_rx) ? colored(d.opt_rx, 'bad') : colored(d.opt_rx, 'ok')) : na() ],
++		[ _('APD bias'),              d.opt_apd ? E('code', {}, d.opt_apd) : dash() ],
++		[ _('Loss samples'),          d.opt_loss || dash() ],
++		[ _('BOSA alarms'),           E('code', {}, d.bosa_alarms || '0x00000000') ],
++		[ _('ONU-ID'),                String(d.onu_id != null ? d.onu_id : '-') ],
++		[ _('OMCC GEM port'),         String(d.omcc_gem != null ? d.omcc_gem : '-') ],
++		[ _('Agent'),                 agent ],
++		[ _('Policy'),                dash() ],
++		[ _('FAKE OMCI'),             _('Disabled') ],
++		[ _('MIB sync counter'),      na() ],
++		[ _('MIB objects'),           na() ],
++		[ _('RX packets'),            String(d.rx_packets != null ? d.rx_packets : '-') ],
++		[ _('RX dropped'),            String(d.rx_dropped != null ? d.rx_dropped : '-') ],
++		[ _('TX packets'),            String(d.tx_packets != null ? d.tx_packets : '-') ],
++		[ _('TX errors'),             String(d.tx_errors != null ? d.tx_errors : '-') ],
++		[ _('OMCI/OAM monitor'),      String(d.omci_oam_monitor != null ? d.omci_oam_monitor : '-') ],
++		[ _('O1 ranging timeouts'),   String(d.to1_timeout_cnt != null ? d.to1_timeout_cnt : '-') ],
++		[ _('Loss of Signal'),        d.los ? colored(_('LOS'), 'bad') : colored(_('signal OK'), 'ok') ],
++		[ _('WAN interface (ponwan0)'), d.ponwan_state ? (d.ponwan_state === 'up' ? colored('up', 'ok') : d.ponwan_state) : na() ],
++		[ _('Agent responses'),       na() ],
++		[ _('Duplicate requests'),    na() ],
++		[ _('Unsupported requests'),  na() ],
++		[ _('FAKE OMCI responses'),   na() ],
++		[ _('Serial number'),         E('code', {}, d.serial || '-') ],
++		[ _('Vendor ID'),             d.vendor_id || '-' ],
++		[ _('Equipment ID'),          d.equipment_id || '-' ],
++		[ _('OLT vendor ID'),         dash() ],
++		[ _('OLT model'),             dash() ],
++		[ _('OLT version'),           dash() ]
++	];
++}
++
++function renderTable(d) {
++	if (!d || !('driver_loaded' in d))
++		return E('em', {}, _('Status unavailable — the econet-xpon driver is not loaded or the rpcd backend is missing.'));
++
++	var tbody = rows(d).map(function(r) {
++		return E('tr', { 'class': 'tr' }, [
++			E('td', { 'class': 'td left', 'width': '33%' }, r[0]),
++			E('td', { 'class': 'td left' }, r[1])
++		]);
++	});
++	return E('table', { 'class': 'table' }, tbody);
++}
++
++return view.extend({
++	load: function() {
++		return callStatus().catch(function() { return {}; });
++	},
++
++	render: function(data) {
++		var container = E('div', { 'class': 'cbi-map' }, [
++			E('h2', {}, _('OMCI Agent Status')),
++			E('div', { 'class': 'cbi-map-descr' },
++				_('The in-kernel econet-xpon agent handles OLT/OMCI requests; status is read from the driver procfs and refreshed every 3 seconds. Fields a full userspace OMCI agent would expose (calibrated BOSA DDM, MIB and agent counters) are shown as Unavailable on this target.')),
++			E('div', { 'id': 'omci-status' }, renderTable(data))
++		]);
++
++		poll.add(function() {
++			return callStatus().then(function(d) {
++				var node = document.getElementById('omci-status');
++				if (node) dom.content(node, renderTable(d));
++			}).catch(function() {});
++		}, 3);
++
++		return container;
++	},
++
++	handleSave: null,
++	handleSaveApply: null,
++	handleReset: null
++});
+diff --git a/package/luci/luci-app-econet-xpon/root/usr/libexec/rpcd/econet-xpon b/package/luci/luci-app-econet-xpon/root/usr/libexec/rpcd/econet-xpon
+new file mode 100644
+index 0000000..bb8ee37
+--- /dev/null
++++ b/package/luci/luci-app-econet-xpon/root/usr/libexec/rpcd/econet-xpon
+@@ -0,0 +1,134 @@
++#!/bin/sh
++# rpcd backend for luci-app-econet-xpon.
++#   status : structured GPON/OMCI agent status (read-only)
++#   raw    : raw driver procfs dumps for the "MIB data" tab
++# All data comes from the in-kernel econet-xpon driver procfs; there is no
++# userspace omcid on this target, so agent/MIB counters and calibrated BOSA
++# DDM (temperature/voltage/tx-power) that a full OMCI agent would expose are
++# reported as unavailable.
++
++. /usr/share/libubox/jshn.sh
++
++readf() { cat "$1" 2>/dev/null; }
++statf() { cat "/sys/class/net/ponwan0/statistics/$1" 2>/dev/null; }
++
++status() {
++	local poninfo pon_mode optical opt_rx opt_apd opt_loss channel
++	local los rogue omci_mon stage to1 rst sn target wanmac
++	local drv daemon ponwan onu_id omcc_gem bosa_alarms vendor equip
++
++	poninfo=$(readf /proc/xpon/ponInfo)
++	pon_mode=$(printf '%s\n' "$poninfo" | sed -n 's/^[[:space:]]*Mode:[[:space:]]*//p' | head -1)
++
++	optical=$(readf /proc/econet_xpon_optical)
++	opt_rx=$(printf '%s\n' "$optical" | sed -n 's/^GPON optical RX[[:space:]]*:[[:space:]]*//p' | head -1)
++	opt_apd=$(printf '%s\n' "$optical" | sed -n 's/^APD bias[[:space:]]*:[[:space:]]*//p' | head -1)
++	opt_loss=$(printf '%s\n' "$optical" | sed -n 's/^loss samples[[:space:]]*:[[:space:]]*//p' | head -1)
++
++	# BOSA DDM (SFF-8472 raw) from the new /proc/econet_xpon_ddmi; scaling is
++	# done in the LuCI view (temp 1/256 C, VCC 100uV, bias 2uA, power 0.1uW/LSB).
++	local ddmi ddm_present ddm_t ddm_v ddm_b ddm_tx ddm_rx
++	ddm_present=0
++	if [ -e /proc/econet_xpon_ddmi ]; then
++		ddmi=$(readf /proc/econet_xpon_ddmi)
++		ddm_present=1
++		ddm_t=$(printf '%s\n' "$ddmi" | sed -n 's/^temperature_8472[[:space:]]*//p' | head -1)
++		ddm_v=$(printf '%s\n' "$ddmi" | sed -n 's/^voltage_8472[[:space:]]*//p' | head -1)
++		ddm_b=$(printf '%s\n' "$ddmi" | sed -n 's/^tx_bias_8472[[:space:]]*//p' | head -1)
++		ddm_tx=$(printf '%s\n' "$ddmi" | sed -n 's/^tx_power_8472[[:space:]]*//p' | head -1)
++		ddm_rx=$(printf '%s\n' "$ddmi" | sed -n 's/^rx_power_8472[[:space:]]*//p' | head -1)
++	fi
++
++	los=$(readf /proc/xpon/los_led)
++	rogue=$(readf /proc/xpon/rogue_mode)
++	omci_mon=$(readf /proc/xpon/omci_oam_monitor)
++	stage=$(readf /proc/gpon/stage_chk_cnt)
++	to1=$(printf '%s' "$stage" | sed -n 's/.*to1_timeout_cnt:\([0-9]\{1,\}\).*/\1/p')
++	rst=$(printf '%s' "$stage" | sed -n 's/.*rst:\([0-9]\{1,\}\).*/\1/p')
++
++	sn=$(readf /sys/module/econet_xpon/parameters/gpon_sn)
++	target=$(readf /sys/module/econet_xpon/parameters/gpon_target)
++	wanmac=$(readf /sys/module/econet_xpon/parameters/wan_mac)
++	vendor=$(printf '%s' "$sn" | cut -c1-4)
++	equip="Airoha EN7528"
++
++	# ONU-ID / OMCC GEM: parsed from ponInfo when ranged, else unassigned (65535)
++	onu_id=$(printf '%s\n' "$poninfo" | sed -n 's/.*ONU[-_ ]*ID[^0-9]*\([0-9]\{1,\}\).*/\1/p' | head -1)
++	omcc_gem=$(printf '%s\n' "$poninfo" | sed -n 's/.*OMCC[^0-9]*\([0-9]\{1,\}\).*/\1/p' | head -1)
++	[ -n "$onu_id" ] || onu_id=65535
++	[ -n "$omcc_gem" ] || omcc_gem=65535
++
++	# Channel up iff the optical RX has a signal (not "LINK DOWN")
++	case "$opt_rx" in
++		""|*"LINK DOWN"*|*"loss"*) channel="Down" ;;
++		*) channel="Up" ;;
++	esac
++	[ "${los:-0}" = "0" ] && bosa_alarms="0x00000000" || bosa_alarms="0x00000001"
++	[ "$channel" = "Down" ] && bosa_alarms="0x00000001"
++
++	drv=0; [ -d /sys/module/econet_xpon ] && drv=1
++	daemon=0
++	for c in /proc/[0-9]*/comm; do
++		[ "$(cat "$c" 2>/dev/null)" = "xpon_daemon" ] && { daemon=1; break; }
++	done
++	ponwan=$(readf /sys/class/net/ponwan0/operstate)
++
++	json_init
++	json_add_boolean driver_loaded "$drv"
++	json_add_boolean omci_daemon "$daemon"
++	json_add_string  gpon_state "${pon_mode:-unknown}"
++	json_add_string  channel "$channel"
++	json_add_string  ponwan_state "${ponwan:-absent}"
++	json_add_int     los "${los:-0}"
++	json_add_int     rogue "${rogue:-0}"
++	json_add_string  opt_rx "${opt_rx:-unavailable}"
++	json_add_string  opt_apd "${opt_apd:-}"
++	json_add_string  opt_loss "${opt_loss:-}"
++	json_add_string  bosa_alarms "$bosa_alarms"
++	json_add_string  onu_id "$onu_id"
++	json_add_string  omcc_gem "$omcc_gem"
++	json_add_int     omci_oam_monitor "${omci_mon:-0}"
++	json_add_int     to1_timeout_cnt "${to1:-0}"
++	json_add_int     stage_rst "${rst:-0}"
++	json_add_int     rx_packets "$(statf rx_packets)"
++	json_add_int     rx_dropped "$(statf rx_dropped)"
++	json_add_int     tx_packets "$(statf tx_packets)"
++	json_add_int     tx_errors  "$(statf tx_errors)"
++	json_add_string  serial "${sn:-}"
++	json_add_string  vendor_id "${vendor:-}"
++	json_add_string  equipment_id "$equip"
++	json_add_string  gpon_target "${target:-}"
++	json_add_string  wan_mac "${wanmac:-}"
++	json_add_boolean ddm_present "$ddm_present"
++	json_add_int     ddm_temp_8472 "${ddm_t:-0}"
++	json_add_int     ddm_vcc_8472 "${ddm_v:-0}"
++	json_add_int     ddm_bias_8472 "${ddm_b:-0}"
++	json_add_int     ddm_txpwr_8472 "${ddm_tx:-0}"
++	json_add_int     ddm_rxpwr_8472 "${ddm_rx:-0}"
++	json_dump
++}
++
++raw() {
++	json_init
++	json_add_string ponInfo "$(readf /proc/xpon/ponInfo)"
++	json_add_string optical "$(readf /proc/econet_xpon_optical)"
++	json_add_string stage_chk "$(readf /proc/gpon/stage_chk_cnt)"
++	json_add_string power_mgmt "$(readf /proc/gpon/power_management)"
++	json_dump
++}
++
++case "$1" in
++	list)
++		json_init
++		json_add_object "status"; json_close_object
++		json_add_object "raw"; json_close_object
++		json_dump
++		;;
++	call)
++		case "$2" in
++			status) status ;;
++			raw) raw ;;
++			*) echo '{}' ;;
++		esac
++		;;
++esac
+diff --git a/package/luci/luci-app-econet-xpon/root/usr/share/luci/menu.d/luci-app-econet-xpon.json b/package/luci/luci-app-econet-xpon/root/usr/share/luci/menu.d/luci-app-econet-xpon.json
+new file mode 100644
+index 0000000..20cfdf9
+--- /dev/null
++++ b/package/luci/luci-app-econet-xpon/root/usr/share/luci/menu.d/luci-app-econet-xpon.json
+@@ -0,0 +1,49 @@
++{
++	"admin/network/econet-xpon": {
++		"title": "GPON",
++		"order": 65,
++		"action": {
++			"type": "firstchild"
++		},
++		"depends": {
++			"acl": [ "luci-app-econet-xpon" ]
++		}
++	},
++
++	"admin/network/econet-xpon/status": {
++		"title": "Status",
++		"order": 1,
++		"action": {
++			"type": "view",
++			"path": "econet-xpon/status"
++		},
++		"depends": {
++			"acl": [ "luci-app-econet-xpon" ]
++		}
++	},
++
++	"admin/network/econet-xpon/configuration": {
++		"title": "Configuration",
++		"order": 2,
++		"action": {
++			"type": "view",
++			"path": "econet-xpon/settings"
++		},
++		"depends": {
++			"acl": [ "luci-app-econet-xpon" ],
++			"uci": { "econet-xpon": true }
++		}
++	},
++
++	"admin/network/econet-xpon/mibdata": {
++		"title": "MIB data",
++		"order": 3,
++		"action": {
++			"type": "view",
++			"path": "econet-xpon/mibdata"
++		},
++		"depends": {
++			"acl": [ "luci-app-econet-xpon" ]
++		}
++	}
++}
+diff --git a/package/luci/luci-app-econet-xpon/root/usr/share/rpcd/acl.d/luci-app-econet-xpon.json b/package/luci/luci-app-econet-xpon/root/usr/share/rpcd/acl.d/luci-app-econet-xpon.json
+new file mode 100644
+index 0000000..c6e16b1
+--- /dev/null
++++ b/package/luci/luci-app-econet-xpon/root/usr/share/rpcd/acl.d/luci-app-econet-xpon.json
+@@ -0,0 +1,14 @@
++{
++	"luci-app-econet-xpon": {
++		"description": "Grant access to the econet-xpon GPON identity settings and status",
++		"read": {
++			"uci": [ "econet-xpon" ],
++			"ubus": {
++				"econet-xpon": [ "status", "raw" ]
++			}
++		},
++		"write": {
++			"uci": [ "econet-xpon" ]
++		}
++	}
++}
+diff --git a/package/luci/luci-app-econet-xpon/src/COPYING b/package/luci/luci-app-econet-xpon/src/COPYING
+new file mode 100644
+index 0000000..80f8f2e
+--- /dev/null
++++ b/package/luci/luci-app-econet-xpon/src/COPYING
+@@ -0,0 +1,11 @@
++SPDX-License-Identifier: GPL-2.0-only
++
++This package is distributed under the terms of the GNU General Public License,
++version 2.
++
++    This program is free software; you can redistribute it and/or modify it
++    under the terms of the GNU General Public License, version 2, as
++    published by the Free Software Foundation.
++
++The full text of the GNU General Public License version 2 is available at
++https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+-- 
+2.56.1
+

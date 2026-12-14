@@ -1,0 +1,118 @@
+From f15b056648c66f4694a7b06b538081ef6020def4 Mon Sep 17 00:00:00 2001
+From: g84 port <g84@localhost>
+Date: Mon, 14 Dec 2026 16:14:12 +0300
+Subject: [PATCH 5/5] econet: innbox-g84: enable the GPON WAN
+
+The stock firmware uses the GPON link as WAN and all four front-panel
+ports as LAN, so wire ponwan0 as wan and add the GPON packages to the
+image. Set the PON/LOS LEDs from the ponwan0 carrier.
+
+Provision a default ONU serial on first boot from the board MAC, the way
+stock fad does it (ISKT61 + last three MAC bytes), and use the label MAC
+for ponwan0. ISP-provisioned serials differ and can be set in LuCI.
+
+Signed-off-by: g84 port <g84@localhost>
+---
+ .../files/etc/init.d/econet-xpon              |  2 +-
+ .../econet/base-files/etc/board.d/01_leds     |  2 ++
+ .../econet/base-files/etc/board.d/02_network  |  4 ++-
+ .../etc/uci-defaults/95-econet-xpon-g84       | 31 +++++++++++++++++++
+ target/linux/econet/image/en7528.mk           |  3 +-
+ 5 files changed, 39 insertions(+), 3 deletions(-)
+ create mode 100755 target/linux/econet/base-files/etc/uci-defaults/95-econet-xpon-g84
+
+diff --git a/package/network/utils/econet-xpon-config/files/etc/init.d/econet-xpon b/package/network/utils/econet-xpon-config/files/etc/init.d/econet-xpon
+index 9eb5012..3a8f6fa 100644
+--- a/package/network/utils/econet-xpon-config/files/etc/init.d/econet-xpon
++++ b/package/network/utils/econet-xpon-config/files/etc/init.d/econet-xpon
+@@ -9,7 +9,7 @@
+ # on subsequent boots kmodloader brings the driver up early WITH the identity
+ # (kmodloader passes the trailing "arg=val" tokens as module options). A changed
+ # identity takes effect on the next reboot.
+-START=41
++START=19
+ STOP=89
+ 
+ sync_autoload() {
+diff --git a/target/linux/econet/base-files/etc/board.d/01_leds b/target/linux/econet/base-files/etc/board.d/01_leds
+index ab5f2ee..9a31d0f 100644
+--- a/target/linux/econet/base-files/etc/board.d/01_leds
++++ b/target/linux/econet/base-files/etc/board.d/01_leds
+@@ -30,6 +30,8 @@ iskratel,innbox-g84)
+ 	ucidef_set_led_netdev "lan2" "lan2" "mt7530-0:0a:green:lan-2" "lan2" "tx rx"
+ 	ucidef_set_led_netdev "lan3" "lan3" "mt7530-0:0b:green:lan-3" "lan3" "tx rx"
+ 	ucidef_set_led_netdev "lan4" "lan4" "mt7530-0:0c:green:lan-4" "lan4" "tx rx"
++	ucidef_set_led_netdev "pon" "pon" "green:pon" "ponwan0" "link"
++	ucidef_set_led_default "los" "los" "red:los" "0"
+ 	;;
+ jiofiber,jcow407|\
+ jiofiber,jcow414)
+diff --git a/target/linux/econet/base-files/etc/board.d/02_network b/target/linux/econet/base-files/etc/board.d/02_network
+index a63af28..0155c02 100644
+--- a/target/linux/econet/base-files/etc/board.d/02_network
++++ b/target/linux/econet/base-files/etc/board.d/02_network
+@@ -15,7 +15,9 @@ econet_setup_interfaces()
+ 		ucidef_set_interface_lan "lan1 lan2 lan3 lan4"
+ 		;;
+ 	iskratel,innbox-g84)
+-		ucidef_set_interfaces_lan_wan "lan2 lan3 lan4" "wan"
++		# Stock layout: the GPON WAN is ponwan0 (econet-xpon), all four
++		# front-panel ports are LAN.
++		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "ponwan0"
+ 		;;
+ 	*)
+ 		# The remaining boards have no DSA switch driver yet.
+diff --git a/target/linux/econet/base-files/etc/uci-defaults/95-econet-xpon-g84 b/target/linux/econet/base-files/etc/uci-defaults/95-econet-xpon-g84
+new file mode 100755
+index 0000000..af2c416
+--- /dev/null
++++ b/target/linux/econet/base-files/etc/uci-defaults/95-econet-xpon-g84
+@@ -0,0 +1,31 @@
++#!/bin/sh
++# First-boot GPON identity for the Innbox G84.
++#
++# The stock firmware derives the default ONU serial from the board MAC as
++# "ISKT61" + the last three MAC bytes (usr/sbin/fad, "set sn ISKT 61.."). Do
++# the same so an unprovisioned unit has a plausible, unique serial instead of
++# the driver's MediaTek default. Units provisioned by an ISP present a different
++# serial (e.g. ISKT30xxxxxx); set it in LuCI ("GPON Identity") or with
++# "uci set econet-xpon.identity.gpon_sn=...".
++
++. /lib/functions.sh
++
++[ "$(board_name)" = "iskratel,innbox-g84" ] || exit 0
++[ -f /etc/config/econet-xpon ] || exit 0
++[ -z "$(uci -q get econet-xpon.identity.gpon_sn)" ] || exit 0
++
++# Base (label) MAC: eth0/gmac0 carries it; the LAN ports share it. A kept config
++# from an older image may have renamed lan1 to wan, so do not rely on lan1.
++mac=""
++for dev in eth0 lan2 br-lan; do
++	mac=$(cat "/sys/class/net/$dev/address" 2>/dev/null | tr -d ':\n')
++	[ ${#mac} -eq 12 ] && break
++	mac=""
++done
++[ -n "$mac" ] || exit 0
++
++uci -q set econet-xpon.identity.gpon_sn="ISKT61$(echo "${mac#??????}" | tr a-f A-F)"
++uci -q set econet-xpon.identity.wan_mac="$(echo "$mac" | sed 's/../&:/g;s/:$//')"
++uci -q commit econet-xpon
++
++exit 0
+diff --git a/target/linux/econet/image/en7528.mk b/target/linux/econet/image/en7528.mk
+index 5f3b1c4..cc11349 100644
+--- a/target/linux/econet/image/en7528.mk
++++ b/target/linux/econet/image/en7528.mk
+@@ -36,7 +36,8 @@ define Device/iskratel_innbox-g84
+   DEVICE_MODEL := Innbox G84
+   DEVICE_DTS := en7528_iskratel_innbox-g84
+   FACTORY_SIZE := 85504k
+-  DEVICE_PACKAGES := kmod-usb3 kmod-mt7603 kmod-mt7615e kmod-mt7615-firmware
++  DEVICE_PACKAGES := kmod-usb3 kmod-mt7603 kmod-mt7615e kmod-mt7615-firmware \
++	econet-xpon-config econet-omcid luci-app-econet-xpon
+ endef
+ TARGET_DEVICES += iskratel_innbox-g84
+ 
+-- 
+2.56.1
+

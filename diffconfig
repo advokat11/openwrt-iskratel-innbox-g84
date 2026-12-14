@@ -31,3 +31,7 @@ CONFIG_PACKAGE_ucode-mod-html=y
 CONFIG_PACKAGE_ucode-mod-log=y
 CONFIG_PACKAGE_uhttpd=y
 CONFIG_PACKAGE_uhttpd-mod-ubus=y
+CONFIG_PACKAGE_econet-omcid=y
+CONFIG_PACKAGE_econet-xpon-config=y
+CONFIG_PACKAGE_kmod-econet-xpon=y
+CONFIG_PACKAGE_luci-app-econet-xpon=y
