@@ -1,0 +1,946 @@
+From ab9858424e9d644e5af9cccf707949a75295da82 Mon Sep 17 00:00:00 2001
+From: g84 port <g84@localhost>
+Date: Mon, 14 Dec 2026 19:03:45 +0300
+Subject: [PATCH 1/2] econet-eth: add WHNAT PPE offload for WiFi
+
+Port the EcoNet WHNAT (CPU-assisted WiFi flow offload) from the airoha
+tree to econet-eth, so MT7603/MT7615 radios without WED can hand IPv4
+TCP/UDP flows to the PPE:
+
+- econet_whnat.c: vif slots assigned on netdev events, upstream frames
+  tagged with the vif slot and injected into the PPE via LAN QDMA
+  channel 7, downstream bound frames returned with CRSN_22 and queued
+  straight to the vif, batching per NAPI poll.
+- econet_ppe.c: bind flows with a WiFi vif as ingress or egress; egress
+  to a vif uses PSE port CDM1 with the 0x5678 L2 tag; invalidate flows
+  when a vif goes down.
+- econet_qdma.c: QDMA RX hook before the netdev path, EN7528 5-bit
+  sport decoding, QDMA TX helper for the embedded Ethernet/WiFi header.
+- econet_eth.c: accept EN7528 DSA/DMA sport values, wire up WHNAT.
+
+Measured on Innbox G84 (phone over 5 GHz 866 Mbps): Wi-Fi NAT
+throughput goes from ~23 MB/s to ~42 MB/s single stream download and
+~60 MB/s upload, Wi-Fi flows show [HW_OFFLOAD] in conntrack.
+
+Based on the airoha_whnat work by Cristian Papa and Matheus Sampaio
+Queiroga.
+---
+ package/kernel/econet-eth/Makefile            |   2 +-
+ .../patches/102-whnat-offload.patch           | 892 ++++++++++++++++++
+ 2 files changed, 893 insertions(+), 1 deletion(-)
+ create mode 100644 package/kernel/econet-eth/patches/102-whnat-offload.patch
+
+diff --git a/package/kernel/econet-eth/Makefile b/package/kernel/econet-eth/Makefile
+index f83369f..14ea5db 100644
+--- a/package/kernel/econet-eth/Makefile
++++ b/package/kernel/econet-eth/Makefile
+@@ -1,7 +1,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=econet-eth
+-PKG_RELEASE:=3
++PKG_RELEASE:=4
+ 
+ PKG_SOURCE_PROTO:=git
+ PKG_SOURCE_URL:=https://github.com/cjdelisle/econet_eth.git
+diff --git a/package/kernel/econet-eth/patches/102-whnat-offload.patch b/package/kernel/econet-eth/patches/102-whnat-offload.patch
+new file mode 100644
+index 0000000..9ec6c5e
+--- /dev/null
++++ b/package/kernel/econet-eth/patches/102-whnat-offload.patch
+@@ -0,0 +1,892 @@
++--- a/Kbuild
+++++ b/Kbuild
++@@ -1,5 +1,5 @@
++ obj-m := econet-eth.o
++-econet-eth-y := econet_eth.o econet_eth_debug.o econet_qdma.o econet_port.o econet_ppe.o
+++econet-eth-y := econet_eth.o econet_eth_debug.o econet_qdma.o econet_port.o econet_ppe.o econet_whnat.o
++ 
++ # PON integration-seam bench spike (M1 Step 1). Promote to a Kconfig symbol later.
++ ccflags-y += -DCONFIG_ECONET_XPON
++--- a/econet_eth.c
+++++ b/econet_eth.c
++@@ -46,6 +46,7 @@
++ #include "qdma_desc.h"
++ #include "qdma_regs.h"
++ #include "econet_eth.h"
+++#include "econet_whnat.h"
++ 
++ #ifdef CONFIG_ECONET_XPON
++ #include <linux/proc_fs.h>
++@@ -151,13 +152,16 @@
++ static struct net_device *en75_get_sport_dev(struct en75_eth_pvt *eth,
++ 					     enum etx_fport sport)
++ {
++-	if (sport == ETX_FPORT_GDM2) {
++-		return eth->ports[1];
++-	} else {
++-		if (sport != ETX_FPORT_GDM1)
++-			dev_info_ratelimited(eth->pub.dev, "rx: on unexpected fport %d\n", sport);
+++	int s = (int)sport;
+++
+++	/* EN7528 reports DSA frames with sport 8 + switch port (and 16..21). */
+++	if (s == ETX_FPORT_GDM2 || s == ETX_FPORT_QDMA1_CPU)
+++		return eth->ports[1] ? eth->ports[1] : eth->ports[0];
+++	if (s == ETX_FPORT_GDM1 || s == ETX_FPORT_QDMA0_CPU ||
+++	    (s >= 8 && s <= 13) || (s >= 16 && s <= 21))
++ 		return eth->ports[0];
++-	}
+++	dev_info_ratelimited(eth->pub.dev, "rx: on unexpected fport %d\n", s);
+++	return eth->ports[0];
++ }
++ 
++ int en75_rx_before_recv(struct en75_eth *eth, struct sk_buff *skb,
++@@ -401,6 +405,7 @@
++ #ifdef CONFIG_ECONET_XPON
++ 	en75_xpon_spike_exit();
++ #endif
+++	en75_whnat_exit();
++ 	en75_debugfs_exit(eth->debug);
++ 
++ 	for (i = 0; i < ARRAY_SIZE(eth->qdma); i++)
++@@ -534,6 +539,11 @@
++ 	if (err)
++ 		dev_warn(&pdev->dev, "PPE init failed %pe, no offload\n",
++ 			 ERR_PTR(err));
+++	else {
+++		en75_whnat_set_ppe(true);
+++		if (eth->qdma[0])
+++			en75_whnat_set_qdma(eth->qdma[0]);
+++	}
++ 
++ #ifdef CONFIG_ECONET_XPON
++ 	en75_xpon_spike_init(eth);
++@@ -552,6 +562,7 @@
++ 
++ static const struct en75_soc_data en7528_soc_data = {
++ 	.dscp_byte_swap = false,
+++	.en7528 = true,
++ };
++ 
++ static const struct of_device_id of_en75_match[] = {
++--- a/econet_eth.h
+++++ b/econet_eth.h
++@@ -16,6 +16,7 @@
++ 
++ struct en75_soc_data {
++ 	bool dscp_byte_swap;
+++	bool en7528;
++ };
++ 
++ /* Number of QDMA engines in this ethernet device. */
++--- a/econet_ppe.c
+++++ b/econet_ppe.c
++@@ -19,6 +19,7 @@
++ #include <net/pkt_cls.h>
++ 
++ #include "econet_eth.h"
+++#include "econet_whnat.h"
++ 
++ static bool ppe = true;
++ module_param(ppe, bool, 0444);
++@@ -44,12 +45,19 @@
++ /* ib2: acnt/meter groups unused (63), dest port 1 = GDM1 (the only valid
++  * destination on EN7528, the stock driver forces it). */
++ #define IB2_GDM1		((63 << 18) | (63 << 12) | (1 << 5))
+++/* dest port 0 = CDM1 (CPU), for WiFi flows bound towards a vif */
+++#define IB2_CPU			((63 << 18) | (63 << 12))
+++/* VPM=1: the L2 tag emitted towards the CPU is an 802.1Q-style tag */
+++#define IB1_VLAN_TAG		BIT(20)
++ 
++ struct en75_ppe_flow {
++ 	struct rhash_head	node;
++ 	unsigned long		cookie;
++ 	int			idx;
++ 	u32			tuple[3];	/* sip, dip, sport << 16 | dport */
+++	s16			whnat_ingress;	/* vif slot or -1 */
+++	s16			whnat_egress;	/* vif slot or -1 */
+++	bool			dead;
++ };
++ 
++ static const struct rhashtable_params flow_ht_params = {
++@@ -314,8 +322,9 @@
++ 	struct flow_match_ipv4_addrs addrs;
++ 	struct flow_match_meta meta;
++ 	struct en75_ppe_flow *flow;
+++	struct net_device *idev;
++ 	struct flow_data d = {};
++-	int i, idx, slot, oport, err;
+++	int i, idx, slot, oport, ovif = -1, igport, ivif, err;
++ 	u32 t[3], e[FOE_WORDS] = {};
++ 	u8 proto;
++ 
++@@ -328,10 +337,15 @@
++ 	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
++ 		return -EOPNOTSUPP;
++ 
++-	/* Only traffic that enters through GDM1 passes the PPE */
+++	/* Traffic enters the PPE either from a DSA port or from a WiFi vif
+++	 * (tagged with its vif slot by the WHNAT upstream hook). */
++ 	flow_rule_match_meta(rule, &meta);
++-	if (dsa_port_of(__dev_get_by_index(&init_net,
++-					   meta.key->ingress_ifindex)) < 0)
+++	idev = dev_get_by_index(&init_net, meta.key->ingress_ifindex);
+++	igport = dsa_port_of(idev);
+++	ivif = (igport < 0 && en75_whnat_active()) ?
+++	       en75_whnat_vif_index(idev) : -1;
+++	dev_put(idev);
+++	if (igport < 0 && ivif < 0)
++ 		return -EOPNOTSUPP;
++ 
++ 	flow_rule_match_control(rule, &ctl);
++@@ -375,19 +389,35 @@
++ 	}
++ 
++ 	oport = dsa_port_of(odev);
++-	if (oport < 0 || !is_valid_ether_addr(d.smac) ||
++-	    !is_valid_ether_addr(d.dmac))
+++	if (oport < 0 && en75_whnat_active())
+++		ovif = en75_whnat_vif_index(odev);
+++	if (oport < 0 && ovif < 0)
+++		return -EOPNOTSUPP;
+++	/* WiFi -> WiFi bridging stays in software for now */
+++	if (ivif >= 0 && ovif >= 0)
+++		return -EOPNOTSUPP;
+++	if (!is_valid_ether_addr(d.smac) || !is_valid_ether_addr(d.dmac))
++ 		return -EOPNOTSUPP;
++ 
++ 	e[1] = t[0];
++ 	e[2] = t[1];
++ 	e[3] = t[2];
++-	e[4] = IB2_GDM1;
+++	if (ovif >= 0) {
+++		/* CPU-assisted egress to a WiFi vif: the PPE rewrites the
+++		 * frame and sends it to the CPU with the vif slot in an
+++		 * 802.1Q-style tag; the QDMA RX path hands it to the vif.
+++		 */
+++		e[4] = IB2_CPU;
+++		e[10] = 0;
+++		e[11] = (EN75_WHNAT_ETYPE << 16) | ovif;
+++	} else {
+++		e[4] = IB2_GDM1;
+++		e[10] = oport << 8;		/* channel = switch port */
+++		e[11] = BIT(oport) << 16;	/* etype = MTK special tag */
+++	}
++ 	e[5] = ntohl(d.saddr);
++ 	e[6] = ntohl(d.daddr);
++ 	e[7] = ntohs(d.sport) << 16 | ntohs(d.dport);
++-	e[10] = oport << 8;			/* channel = switch port */
++-	e[11] = BIT(oport) << 16;		/* etype = MTK special tag */
++ 	e[12] = get_unaligned_be32(d.dmac);
++ 	e[13] = get_unaligned_be16(d.dmac + 4) << 16;
++ 	e[14] = get_unaligned_be32(d.smac);
++@@ -417,6 +447,9 @@
++ 
++ 	flow->cookie = f->cookie;
++ 	flow->idx = slot;
+++	flow->whnat_ingress = ivif;
+++	flow->whnat_egress = ovif;
+++	flow->dead = false;
++ 	memcpy(flow->tuple, t, sizeof(t));
++ 	err = rhashtable_insert_fast(&p.flows, &flow->node, flow_ht_params);
++ 	if (err) {
++@@ -434,6 +467,7 @@
++ 		WRITE_ONCE(h[0], FIELD_PREP(IB1_STATE, IB1_STATE_BIND) |
++ 			   (proto == IPPROTO_UDP ? IB1_UDP : 0) | IB1_TTL |
++ 			   IB1_VLAN_LAYER(1) |
+++			   (ovif >= 0 ? IB1_VLAN_TAG : 0) |
++ 			   (readl(p.fe + FE_FOE_TS) & IB1_TS));
++ 		wmb();
++ 	}
++@@ -470,8 +504,9 @@
++ 
++ 	h = foe_entry(flow->idx);
++ 	ib1 = READ_ONCE(h[0]);
++-	/* Aged out or overwritten: report it idle so the flow times out */
++-	if (!foe_is(h, flow->tuple) ||
+++	/* Aged out, invalidated or overwritten: report it idle so the flow
+++	 * times out and nft destroys it. */
+++	if (flow->dead || !foe_is(h, flow->tuple) ||
++ 	    FIELD_GET(IB1_STATE, ib1) != IB1_STATE_BIND)
++ 		idle = 3600;
++ 	else
++@@ -480,6 +515,35 @@
++ 	return 0;
++ }
++ 
+++void en75_whnat_invalidate_vif(int idx)
+++{
+++	struct en75_ppe_flow *flow;
+++	struct rhashtable_iter iter;
+++
+++	if (!p.up)
+++		return;
+++	mutex_lock(&p.lock);
+++	rhashtable_walk_enter(&p.flows, &iter);
+++	rhashtable_walk_start(&iter);
+++	while ((flow = rhashtable_walk_next(&iter)) != NULL) {
+++		u32 *h;
+++
+++		if (IS_ERR(flow))
+++			continue;
+++		if (flow->whnat_ingress != idx && flow->whnat_egress != idx)
+++			continue;
+++		flow->dead = true;
+++		h = foe_entry(flow->idx);
+++		if (foe_is(h, flow->tuple)) {
+++			WRITE_ONCE(h[0], 0);
+++			wmb();
+++		}
+++	}
+++	rhashtable_walk_stop(&iter);
+++	rhashtable_walk_exit(&iter);
+++	mutex_unlock(&p.lock);
+++}
+++
++ static int ppe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
++ {
++ 	struct flow_cls_offload *cls = type_data;
++--- a/econet_qdma.c
+++++ b/econet_qdma.c
++@@ -15,6 +15,7 @@
++ #include "qdma_desc.h"
++ #include "qdma_regs.h"
++ #include "econet_eth.h"
+++#include "econet_whnat.h"
++ #ifdef CONFIG_ECONET_XPON
++ #include <linux/export.h>
++ #endif
++@@ -168,14 +169,15 @@
++ }
++ 
++ static void en75_qdma_rx_process_one(struct en75_q_rx *q, u32 cpu_i,
++-				     enum dma_data_direction dir)
+++				     enum dma_data_direction dir,
+++				     struct en75_whnat_batch *batch)
++ {
++ 	struct en75_q_rx_ent *e = &q->entry[cpu_i];
++ 	struct sk_buff *skb;
++ 	struct page *page;
++ 	struct desc desc;
++ 	u32 hash;
++-	u8 sport;
+++	u8 sport, reason;
++ 	int len;
++ 
++ 	memcpy(&desc, &q->desc[cpu_i], sizeof(desc));
++@@ -211,7 +213,11 @@
++ 	/* TODO: When we begin supporting the PPE, we will handle
++ 	 *       PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED here. */
++ 
++-	sport = get_erx_sport(&desc.msg.erx);
+++	if (q->qdma->soc->en7528)
+++		sport = get_erx_sport_en7528(&desc.msg.erx);
+++	else
+++		sport = get_erx_sport(&desc.msg.erx);
+++	reason = get_erx_crsn(&desc.msg.erx);
++ #ifdef CONFIG_ECONET_XPON
++ 	/* PON engine (qdma[1]) has no GDM netdev; hand RX frames to the PON
++ 	 * sub-driver instead of the sport->netdev path (which would NULL-deref
++@@ -223,6 +229,10 @@
++ 		return;
++ 	}
++ #endif
+++	if (q->qdma->id == 0 &&
+++	    en75_whnat_rx(skb, &q->napi, q->qdma->id, sport, reason, hash,
+++			  batch))
+++		return;
++ 	if (en75_rx_before_recv(q->qdma->eth, skb, sport))
++ 		dev_kfree_skb(skb);
++ 	else
++@@ -235,7 +245,8 @@
++ 	page_pool_put_full_page(q->page_pool, page, false);
++ }
++ 
++-static int en75_qdma_rx_process(struct en75_q_rx *q, int budget)
+++static int en75_qdma_rx_process(struct en75_q_rx *q, int budget,
+++				struct en75_whnat_batch *batch)
++ {
++ 	enum dma_data_direction dir = page_pool_get_dma_dir(q->page_pool);
++ 	u32 hardware_i = en75_rreg(&q->qchain_regs->rx_hwi);
++@@ -249,7 +260,7 @@
++ 	cpu_i = (q->cpu_i + 1) % ndesc;
++ 
++ 	for (done = 0; done < budget && cpu_i != hardware_i; done++) {
++-		en75_qdma_rx_process_one(q, cpu_i, dir);
+++		en75_qdma_rx_process_one(q, cpu_i, dir, batch);
++ 		cpu_i = (cpu_i + 1) % ndesc;
++ 	}
++ 
++@@ -374,13 +385,22 @@
++ {
++ 	struct en75_q_rx *q = container_of(napi, struct en75_q_rx, napi);
++ 	struct en75_qdma *qdma = q->qdma;
+++	struct en75_whnat_batch batch, *pending = NULL;
++ 	int cur, done = 0;
++ 
+++	if (!qdma->id && en75_whnat_active()) {
+++		pending = &batch;
+++		en75_whnat_batch_init(pending);
+++	}
+++
++ 	do {
++-		cur = en75_qdma_rx_process(q, budget - done);
+++		cur = en75_qdma_rx_process(q, budget - done, pending);
++ 		done += cur;
++ 	} while (cur && done < budget);
++ 
+++	if (pending)
+++		en75_whnat_batch_flush(pending);
+++
++ 	if (done < budget && napi_complete(napi)) {
++ 		union en75_irq_purpose purpose;
++ 		union irq_bit b;
++@@ -679,6 +699,26 @@
++ 		EBUSY : 0;
++ }
++ 
+++int en75_whnat_qdma_xmit(struct en75_qdma *qdma, struct sk_buff *skb)
+++{
+++	union desc_msg msg = {};
+++	int ret;
+++
+++	if (qdma->id || !READ_ONCE(qdma->users))
+++		return -EOPNOTSUPP;
+++
+++	if (skb_is_nonlinear(skb) && skb_linearize(skb))
+++		return -ENOMEM;
+++
+++	set_etx_channel(&msg.etx, 7);
+++	set_etx_queue(&msg.etx, 0);
+++	set_etx_fport(&msg.etx, ETX_FPORT_PPE);
+++
+++	ret = en75_qdma_xmit(qdma, skb, &msg, 0);
+++	/* Only zero and EBUSY denote an skb consumed by the descriptor ring. */
+++	return ret == 0 || ret == EBUSY ? 0 : ret < 0 ? ret : -EIO;
+++}
+++
++ /* Init functions, no locks, assumed non-concurrent */
++ 
++ static int en75_init_rx_queue(struct en75_q_rx *q,
++--- a/econet_whnat.c
+++++ b/econet_whnat.c
++@@ -0,0 +1,454 @@
+++// SPDX-License-Identifier: GPL-2.0-only
+++/*
+++ * EcoNet WHNAT: PPE flow offload for WiFi netdevs without WED support.
+++ *
+++ * Radios without a WED integration, including MT7603 and MT7615, can use the
+++ * PPE through a CPU-assisted path:
+++ *
+++ * - Upstream, mt76 offers each received Ethernet frame to
+++ *   en75_whnat_upstream_early() before GRO. The frame gets an 802.1Q tag
+++ *   carrying the index of its vif and goes to the PPE through the LAN QDMA.
+++ *   A bound flow leaves through its GDM port. An unbound one comes back to
+++ *   the CPU still tagged, which lets the PPE bind it, and is handed to GRO
+++ *   on its vif as if mt76 had never offered it.
+++ * - Downstream, a flow towards a vif is bound with the CPU as destination and
+++ *   the vif index in its L2 tag. The PPE returns the rewritten frames with
+++ *   CRSN_22, and they are queued straight to the vif.
+++ *
+++ * Each vif netdev holds one of the EN75_WHNAT_VIFS slots. Netdevice events
+++ * hand them out: a cfg80211 AP, AP VLAN or station netdev gets one when it
+++ * comes up and loses it when it goes down, so mt76 only has to offer
+++ * received frames.
+++ */
+++
+++#include <linux/etherdevice.h>
+++#include <linux/if_arp.h>
+++#include <linux/if_vlan.h>
+++#include <linux/module.h>
+++#include <linux/mutex.h>
+++#include <linux/rcupdate.h>
+++#include <linux/unaligned.h>
+++#include <linux/export.h>
+++#include <net/cfg80211.h>
+++#include <net/dsa.h>
+++#include <net/sch_generic.h>
+++
+++#include "econet_eth.h"
+++#include "econet_whnat.h"
+++
+++/* PPE CPU reason: hit bind and force route to CPU. */
+++#define EN75_WHNAT_CRSN_BOUND		0x16
+++
+++static struct net_device __rcu *vifs[EN75_WHNAT_VIFS];
+++static struct en75_qdma __rcu *active_qdma;
+++static bool ppe_active;
+++static DEFINE_MUTEX(vif_lock);
+++static bool notifier_registered;
+++
+++static bool whnat_enable = true;
+++module_param(whnat_enable, bool, 0644);
+++MODULE_PARM_DESC(whnat_enable, "Hand WiFi frames to the EcoNet PPE");
+++
+++static atomic_t handed = ATOMIC_INIT(0);
+++static atomic_t completed = ATOMIC_INIT(0);
+++static atomic_t returned = ATOMIC_INIT(0);
+++static atomic_t downstream = ATOMIC_INIT(0);
+++static atomic_t fallback = ATOMIC_INIT(0);
+++
+++static int counter_get(char *buf, const struct kernel_param *kp)
+++{
+++	return sysfs_emit(buf, "%u\n", (unsigned int)atomic_read(kp->arg));
+++}
+++
+++static int counter_set(const char *val, const struct kernel_param *kp)
+++{
+++	return -EPERM;
+++}
+++
+++static const struct kernel_param_ops counter_ops = {
+++	.set = counter_set,
+++	.get = counter_get,
+++};
+++
+++module_param_cb(whnat_handed, &counter_ops, &handed, 0444);
+++module_param_cb(whnat_completed, &counter_ops, &completed, 0444);
+++module_param_cb(whnat_returned, &counter_ops, &returned, 0444);
+++module_param_cb(whnat_downstream, &counter_ops, &downstream, 0444);
+++module_param_cb(whnat_fallback, &counter_ops, &fallback, 0444);
+++
+++bool en75_whnat_active(void)
+++{
+++	return READ_ONCE(whnat_enable) && READ_ONCE(ppe_active) &&
+++	       rcu_access_pointer(active_qdma);
+++}
+++
+++static int en75_whnat_netdev_event(struct notifier_block *nb,
+++				   unsigned long event, void *ptr);
+++
+++static struct notifier_block en75_whnat_netdev_notifier = {
+++	.notifier_call = en75_whnat_netdev_event,
+++};
+++
+++void en75_whnat_set_ppe(bool up)
+++{
+++	WRITE_ONCE(ppe_active, up);
+++	if (!up)
+++		return;
+++	if (notifier_registered)
+++		return;
+++	if (register_netdevice_notifier(&en75_whnat_netdev_notifier))
+++		pr_warn("econet: WHNAT netdevice notifier failed\n");
+++	else
+++		notifier_registered = true;
+++}
+++
+++void en75_whnat_set_qdma(struct en75_qdma *qdma)
+++{
+++	rcu_assign_pointer(active_qdma, qdma);
+++}
+++
+++void en75_whnat_clear_qdma(struct en75_qdma *qdma)
+++{
+++	if (rcu_access_pointer(active_qdma) != qdma)
+++		return;
+++	RCU_INIT_POINTER(active_qdma, NULL);
+++	synchronize_net();
+++}
+++
+++/* Free a slot. The caller holds vif_lock. */
+++static void en75_whnat_release_slot(int idx, bool invalidate)
+++{
+++	struct net_device *dev;
+++
+++	dev = rcu_dereference_protected(vifs[idx], lockdep_is_held(&vif_lock));
+++	if (!dev)
+++		return;
+++
+++	RCU_INIT_POINTER(vifs[idx], NULL);
+++	synchronize_net();
+++
+++	if (invalidate)
+++		en75_whnat_invalidate_vif(idx);
+++
+++	dev_put(dev);
+++}
+++
+++static void en75_whnat_clear_all(void)
+++{
+++	int i;
+++
+++	WRITE_ONCE(ppe_active, false);
+++	RCU_INIT_POINTER(active_qdma, NULL);
+++	synchronize_net();
+++	if (notifier_registered) {
+++		unregister_netdevice_notifier(&en75_whnat_netdev_notifier);
+++		notifier_registered = false;
+++	}
+++
+++	mutex_lock(&vif_lock);
+++	for (i = 0; i < EN75_WHNAT_VIFS; i++)
+++		en75_whnat_release_slot(i, false);
+++	mutex_unlock(&vif_lock);
+++}
+++
+++void en75_whnat_exit(void)
+++{
+++	en75_whnat_clear_all();
+++}
+++
+++/* Give a WiFi netdev a slot; the slot index tags its frames in the PPE. */
+++static int en75_whnat_register_vif(struct net_device *dev)
+++{
+++	int i, idx = -ENOSPC;
+++
+++	if (!dev || !READ_ONCE(ppe_active))
+++		return -ENODEV;
+++
+++	mutex_lock(&vif_lock);
+++	for (i = 0; i < EN75_WHNAT_VIFS; i++) {
+++		struct net_device *cur;
+++
+++		cur = rcu_dereference_protected(vifs[i],
+++						lockdep_is_held(&vif_lock));
+++		if (cur == dev) {
+++			idx = i;
+++			goto out;
+++		}
+++		if (!cur && idx < 0)
+++			idx = i;
+++	}
+++
+++	if (idx >= 0) {
+++		dev_hold(dev);
+++		rcu_assign_pointer(vifs[idx], dev);
+++	}
+++out:
+++	mutex_unlock(&vif_lock);
+++
+++	return idx;
+++}
+++
+++static void en75_whnat_unregister_vif(struct net_device *dev)
+++{
+++	int i;
+++
+++	if (!dev)
+++		return;
+++
+++	mutex_lock(&vif_lock);
+++	for (i = 0; i < EN75_WHNAT_VIFS; i++) {
+++		if (rcu_access_pointer(vifs[i]) == dev)
+++			en75_whnat_release_slot(i, true);
+++	}
+++	mutex_unlock(&vif_lock);
+++}
+++
+++static bool en75_whnat_eligible(struct net_device *dev)
+++{
+++	struct wireless_dev *wdev = dev->ieee80211_ptr;
+++
+++	/* Native econet netdevs have no wireless_dev. */
+++	if (!wdev || dev->type != ARPHRD_ETHER ||
+++	    netdev_uses_dsa(dev) || dsa_user_dev_check(dev))
+++		return false;
+++
+++	return wdev->iftype == NL80211_IFTYPE_AP ||
+++	       wdev->iftype == NL80211_IFTYPE_AP_VLAN ||
+++	       wdev->iftype == NL80211_IFTYPE_STATION;
+++}
+++
+++static int en75_whnat_netdev_event(struct notifier_block *nb,
+++				   unsigned long event, void *ptr)
+++{
+++	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+++	int idx;
+++
+++	switch (event) {
+++	case NETDEV_UP:
+++		if (!en75_whnat_eligible(dev))
+++			break;
+++		idx = en75_whnat_register_vif(dev);
+++		if (idx < 0)
+++			netdev_warn(dev, "WHNAT slot unavailable: %d\n", idx);
+++		break;
+++	case NETDEV_GOING_DOWN:
+++	case NETDEV_UNREGISTER:
+++		en75_whnat_unregister_vif(dev);
+++		break;
+++	default:
+++		break;
+++	}
+++
+++	return NOTIFY_DONE;
+++}
+++
+++int en75_whnat_vif_index(struct net_device *dev)
+++{
+++	int i, idx = -1;
+++
+++	if (!dev)
+++		return -1;
+++
+++	rcu_read_lock();
+++	for (i = 0; i < EN75_WHNAT_VIFS; i++) {
+++		if (rcu_dereference(vifs[i]) == dev) {
+++			idx = i;
+++			break;
+++		}
+++	}
+++	rcu_read_unlock();
+++
+++	return idx;
+++}
+++
+++bool en75_whnat_upstream_early(struct sk_buff *skb)
+++{
+++	struct net_device *vif_dev;
+++	struct en75_qdma *qdma;
+++	bool taken = false;
+++	int idx;
+++
+++	if (!READ_ONCE(whnat_enable) || !skb || !skb->dev ||
+++	    skb->protocol != htons(ETH_P_IP) || skb_is_gso(skb) ||
+++	    skb_vlan_tag_present(skb))
+++		return false;
+++
+++	idx = en75_whnat_vif_index(skb->dev);
+++	if (idx < 0 || !skb_mac_header_was_set(skb) ||
+++	    skb->data - skb_mac_header(skb) != ETH_HLEN)
+++		return false;
+++
+++	/* Broadcast and multicast control traffic stays on the host. */
+++	if (is_multicast_ether_addr(eth_hdr(skb)->h_dest))
+++		return false;
+++
+++	rcu_read_lock_bh();
+++	qdma = rcu_dereference_bh(active_qdma);
+++	if (!READ_ONCE(ppe_active) || !qdma)
+++		goto out;
+++
+++	if ((skb_is_nonlinear(skb) && skb_linearize(skb)) ||
+++	    skb_cow_head(skb, ETH_HLEN + VLAN_HLEN))
+++		goto out;
+++
+++	/* Put the Ethernet header back and tag the frame with its vif. */
+++	vif_dev = skb->dev;
+++	skb_push(skb, ETH_HLEN + VLAN_HLEN);
+++	memmove(skb->data, skb->data + VLAN_HLEN, 2 * ETH_ALEN);
+++	put_unaligned_be16(ETH_P_8021Q, skb->data + 12);
+++	put_unaligned_be16(idx, skb->data + 14);
+++
+++	/* The frame no longer belongs to a netdev queue (no BQL accounting). */
+++	skb->dev = NULL;
+++	if (en75_whnat_qdma_xmit(qdma, skb) >= 0) {
+++		atomic_inc(&handed);
+++		taken = true;
+++	} else {
+++		memmove(skb->data + VLAN_HLEN, skb->data, 2 * ETH_ALEN);
+++		skb_pull(skb, VLAN_HLEN + ETH_HLEN);
+++		skb->dev = vif_dev;
+++	}
+++out:
+++	if (!taken)
+++		atomic_inc(&fallback);
+++	rcu_read_unlock_bh();
+++
+++	return taken;
+++}
+++EXPORT_SYMBOL_GPL(en75_whnat_upstream_early);
+++
+++void en75_whnat_batch_init(struct en75_whnat_batch *batch)
+++{
+++	int i;
+++
+++	for (i = 0; i < EN75_WHNAT_VIFS; i++) {
+++		__skb_queue_head_init(&batch->queue[i]);
+++		batch->dev[i] = NULL;
+++	}
+++}
+++
+++/*
+++ * dev_queue_xmit() hands a list of frames to the driver as is only when the
+++ * TX queue has no qdisc that queues; a qdisc enqueues the first frame alone
+++ * and the rest of the list is lost. IFF_NO_QUEUE only selects the default
+++ * qdisc: a vif keeps it when one is attached (SQM, fq_codel), so look at the
+++ * qdiscs themselves.
+++ */
+++static bool en75_whnat_dev_queueless(struct net_device *dev)
+++{
+++	unsigned int i;
+++
+++	for (i = 0; i < dev->real_num_tx_queues; i++) {
+++		struct netdev_queue *txq = netdev_get_tx_queue(dev, i);
+++
+++		if (rcu_dereference_bh(txq->qdisc)->enqueue)
+++			return false;
+++	}
+++
+++	return true;
+++}
+++
+++void en75_whnat_batch_flush(struct en75_whnat_batch *batch)
+++{
+++	int i;
+++
+++	for (i = 0; i < EN75_WHNAT_VIFS; i++) {
+++		struct sk_buff *skb, *head = NULL, *tail = NULL;
+++		struct net_device *dev = batch->dev[i];
+++		struct sk_buff_head *q = &batch->queue[i];
+++
+++		if (!dev)
+++			continue;
+++
+++		if (q->qlen > 1 && en75_whnat_dev_queueless(dev) &&
+++		    !dev_nit_active(dev)) {
+++			while ((skb = __skb_dequeue(q))) {
+++				if (!head)
+++					head = skb;
+++				else
+++					tail->next = skb;
+++				tail = skb;
+++			}
+++			tail->next = NULL;
+++			dev_queue_xmit(head);
+++		} else {
+++			while ((skb = __skb_dequeue(q)))
+++				dev_queue_xmit(skb);
+++		}
+++
+++		dev_put(dev);
+++		batch->dev[i] = NULL;
+++	}
+++}
+++
+++bool en75_whnat_rx(struct sk_buff *skb, struct napi_struct *napi,
+++		   u8 qdma_id, u8 sport, u8 reason, u16 hash,
+++		   struct en75_whnat_batch *batch)
+++{
+++	bool bound = reason == EN75_WHNAT_CRSN_BOUND;
+++	struct net_device *dev;
+++	u16 proto, idx;
+++
+++	if (!READ_ONCE(ppe_active) ||
+++	    skb_headlen(skb) < ETH_HLEN + VLAN_HLEN)
+++		return false;
+++
+++	proto = get_unaligned_be16(skb->data + 12);
+++	if (bound) {
+++		if (proto != ETH_P_8021Q && proto != EN75_WHNAT_ETYPE)
+++			return false;
+++	} else if (qdma_id != 0 || sport != 0 || proto != ETH_P_8021Q) {
+++		return false;
+++	}
+++
+++	idx = get_unaligned_be16(skb->data + 14) & VLAN_VID_MASK;
+++	if (idx >= EN75_WHNAT_VIFS)
+++		return false;
+++
+++	rcu_read_lock_bh();
+++	if (!READ_ONCE(ppe_active)) {
+++		rcu_read_unlock_bh();
+++		return false;
+++	}
+++	dev = batch && batch->dev[idx] ? batch->dev[idx] :
+++					 rcu_dereference_bh(vifs[idx]);
+++	if (!dev || !netif_running(dev)) {
+++		rcu_read_unlock_bh();
+++		return false;
+++	}
+++	if (bound && skb_cow_head(skb, EN75_WHNAT_RX_HEADROOM)) {
+++		rcu_read_unlock_bh();
+++		dev_kfree_skb_any(skb);
+++		return true;
+++	}
+++
+++	/* Drop the tag. */
+++	memmove(skb->data + VLAN_HLEN, skb->data, 2 * ETH_ALEN);
+++	skb_pull(skb, VLAN_HLEN);
+++	skb->dev = dev;
+++	skb_dst_drop(skb);
+++
+++	if (bound) {
+++		skb_reset_mac_header(skb);
+++		skb_set_network_header(skb, ETH_HLEN);
+++		skb->protocol = eth_hdr(skb)->h_proto;
+++		atomic_inc(&downstream);
+++		if (batch) {
+++			if (!batch->dev[idx]) {
+++				dev_hold(dev);
+++				batch->dev[idx] = dev;
+++			}
+++			__skb_queue_tail(&batch->queue[idx], skb);
+++		} else {
+++			dev_queue_xmit(skb);
+++		}
+++	} else {
+++		skb->protocol = eth_type_trans(skb, dev);
+++		atomic_inc(&returned);
+++		/* Below the mt76 hook: this frame is never offered again. */
+++		napi_gro_receive(napi, skb);
+++	}
+++	rcu_read_unlock_bh();
+++
+++	return true;
+++}
++--- a/econet_whnat.h
+++++ b/econet_whnat.h
++@@ -0,0 +1,46 @@
+++/* SPDX-License-Identifier: GPL-2.0-only */
+++/*
+++ * EcoNet WHNAT: PPE flow offload for WiFi netdevs without WED support.
+++ */
+++#ifndef _ECONET_WHNAT_H
+++#define _ECONET_WHNAT_H
+++
+++#include <linux/netdevice.h>
+++#include <linux/skbuff.h>
+++
+++struct en75_eth;
+++struct en75_qdma;
+++struct napi_struct;
+++
+++#define EN75_WHNAT_VIFS			16
+++/* Marker the PPE writes in the L2 tag of flows bound to a WiFi vif. */
+++#define EN75_WHNAT_ETYPE		0x5678
+++/* Headroom a handed-off bound frame needs for the WiFi TX descriptor. */
+++#define EN75_WHNAT_RX_HEADROOM		64
+++
+++/* Bound frames collected in one NAPI poll, flushed per vif at its end. */
+++struct en75_whnat_batch {
+++	struct sk_buff_head queue[EN75_WHNAT_VIFS];
+++	struct net_device *dev[EN75_WHNAT_VIFS];
+++};
+++
+++bool en75_whnat_active(void);
+++int en75_whnat_vif_index(struct net_device *dev);
+++void en75_whnat_set_ppe(bool up);
+++void en75_whnat_set_qdma(struct en75_qdma *qdma);
+++void en75_whnat_clear_qdma(struct en75_qdma *qdma);
+++void en75_whnat_exit(void);
+++void en75_whnat_batch_init(struct en75_whnat_batch *batch);
+++void en75_whnat_batch_flush(struct en75_whnat_batch *batch);
+++bool en75_whnat_rx(struct sk_buff *skb, struct napi_struct *napi,
+++		   u8 qdma_id, u8 sport, u8 reason, u16 hash,
+++		   struct en75_whnat_batch *batch);
+++
+++/* Called by mt76 through symbol_get(). */
+++bool en75_whnat_upstream_early(struct sk_buff *skb);
+++
+++/* Provided by econet_qdma.c / econet_ppe.c. */
+++int en75_whnat_qdma_xmit(struct en75_qdma *qdma, struct sk_buff *skb);
+++void en75_whnat_invalidate_vif(int idx);
+++
+++#endif /* _ECONET_WHNAT_H */
++--- a/qdma_desc.h
+++++ b/qdma_desc.h
++@@ -313,9 +313,14 @@
++ static inline void set_erx_l4f(struct qdma_desc_erx *x, bool v) {
++ 	x->bitfield_0 = FIELD_SET(x->bitfield_0, ERX_L4F, v);
++ }
+++#define ERX_SPORT_MASK_EN7528				GENMASK(23, 19)
+++
++ static inline u8 get_erx_sport(struct qdma_desc_erx *x) {
++ 	return FIELD_GET(ERX_SPORT_MASK, x->bitfield_0);
++ }
+++static inline u8 get_erx_sport_en7528(struct qdma_desc_erx *x) {
+++	return FIELD_GET(ERX_SPORT_MASK_EN7528, x->bitfield_0);
+++}
++ static inline void set_erx_sport(struct qdma_desc_erx *x, u8 v) {
++ 	x->bitfield_0 = FIELD_SET(x->bitfield_0, ERX_SPORT_MASK, v);
++ }
+-- 
+2.56.1
+

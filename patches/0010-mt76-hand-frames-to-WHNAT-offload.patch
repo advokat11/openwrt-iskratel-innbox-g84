@@ -1,0 +1,71 @@
+From fade4e04fce6d50a210153a7118de3329721e2e0 Mon Sep 17 00:00:00 2001
+From: g84 port <g84@localhost>
+Date: Mon, 14 Dec 2026 19:03:45 +0300
+Subject: [PATCH 2/2] mt76: hand received frames to the EN751221 WHNAT offload
+
+Offer each received Ethernet frame to en75_whnat_upstream_early() before
+GRO. The hook is looked up with symbol_get() once per NAPI poll, so mt76
+keeps working without the offload driver. Adapted from the airoha tree
+patch by Cristian Papa.
+---
+ ...frames-to-the-EN751221-WHNAT-offload.patch | 48 +++++++++++++++++++
+ 1 file changed, 48 insertions(+)
+ create mode 100644 package/kernel/mt76/patches/130-mt76-hand-frames-to-the-EN751221-WHNAT-offload.patch
+
+diff --git a/package/kernel/mt76/patches/130-mt76-hand-frames-to-the-EN751221-WHNAT-offload.patch b/package/kernel/mt76/patches/130-mt76-hand-frames-to-the-EN751221-WHNAT-offload.patch
+new file mode 100644
+index 0000000..a7299d9
+--- /dev/null
++++ b/package/kernel/mt76/patches/130-mt76-hand-frames-to-the-EN751221-WHNAT-offload.patch
+@@ -0,0 +1,48 @@
++--- a/mac80211.c
+++++ b/mac80211.c
++@@ -4,6 +4,7 @@
++  */
++ #include <linux/sched.h>
++ #include <linux/of.h>
+++#include <linux/module.h>
++ #include "mt76.h"
++ 
++ #define CHAN2G(_idx, _freq) {			\
++@@ -1807,6 +1808,7 @@
++ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
++ 		      struct napi_struct *napi)
++ {
+++	bool (*whnat_early)(struct sk_buff *skb) = NULL;
++ 	struct ieee80211_sta *sta;
++ 	struct ieee80211_hw *hw;
++ 	struct sk_buff *skb, *tmp;
++@@ -1854,10 +1856,19 @@
++ 		return;
++ 	}
++ 
+++	/* EcoNet WHNAT: offer received frames to the PPE offload before GRO.
+++	 * Looked up once per poll; the hook keeps the frames it takes. The
+++	 * symbol is optional, mt76 keeps working without the offload driver.
+++	 */
+++	whnat_early = symbol_get(en75_whnat_upstream_early);
++ 	list_for_each_entry_safe(skb, tmp, &list, list) {
++ 		skb_list_del_init(skb);
+++		if (whnat_early && whnat_early(skb))
+++			continue;
++ 		napi_gro_receive(napi, skb);
++ 	}
+++	if (whnat_early)
+++		symbol_put(en75_whnat_upstream_early);
++ }
++ 
++ void mt76_rx_poll_complete(struct mt76_dev *dev, enum mt76_rxq_id q,
++--- a/mt76.h
+++++ b/mt76.h
++@@ -2422,4 +2422,7 @@
++ 	return ctx->phy;
++ }
++ 
+++/* Provided by the EcoNet ethernet driver when WHNAT offload is built. */
+++bool en75_whnat_upstream_early(struct sk_buff *skb);
+++
++ #endif
+-- 
+2.56.1
+
